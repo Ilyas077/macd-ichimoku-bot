@@ -1,4 +1,4 @@
-name: Liquidity & EMA 50/200 Scanner
+name: Signal Bot V5
 
 on:
   workflow_dispatch:
@@ -6,16 +6,22 @@ on:
 jobs:
   run-bot:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run:  pip install pandas numpy matplotlib requests
-
-
+      - run: pip install pandas numpy matplotlib requests
       - name: Run bot
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: python bot.py
+      - name: Save state
+        run: |
+          git config user.name "bot"
+          git config user.email "bot@https://github.com"
+          git add state.json
+          git diff --staged --quiet || (git commit -m "update state" && git push)
