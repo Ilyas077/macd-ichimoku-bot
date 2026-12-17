@@ -22,6 +22,7 @@ jobs:
       - name: Save state
         run: |
           git config user.name "bot"
-          git config user.email "bot@https://github.com"
+          git config user.email "bot@noreply.local"
           git add state.json
           git diff --staged --quiet || (git commit -m "update state" && git push)
+
