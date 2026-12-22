@@ -12,12 +12,18 @@ CHAT_ID = "".join((os.environ.get("TG_CHAT_ID") or "").split())
 SYMBOLS = (
     "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT",
     "LTCUSDT", "DASHUSDT", "AVAXUSDT", "UNIUSDT", "AAVEUSDT",
-    "SUIUSDT", "TAOUSDT"
+    "SUIUSDT", "TAOUSDT", "HYPEUSDT"
 )
 
-INTERVAL = "15m"            # 15-минутный график
+INTERVAL = "1h"             # Часовой график (как на скриншотах)
 FAST_EMA_PERIOD = 9         # Зелёная линия (EMA 9)
 SLOW_SMA_PERIOD = 13        # Синяя линия (SMA 13)
+
+# --- Фильтры от пилы (боковика) ---
+MIN_ADX = 20.0              # Ниже 20 на графике горизонтальный флэт (пила)
+MIN_SPREAD_PCT = 0.08       # Минимальный зазор между EMA 9 и MA 13 после пересечения (%)
+VOL_MULT = 1.05             # Объём свечи не ниже среднего за 10 часов
+
 STATE_FILE = "state.json"
 ALMATY_TZ = timezone(timedelta(hours=5))
 # =============================================
@@ -27,11 +33,10 @@ BYBIT_URL = base64.b64decode("aHR0cHM6Ly9hcGkuYnliaXQuY29tL3Y1L21hcmtldC9rbGluZQ
 BINANCE_URL = base64.b64decode("aHR0cHM6Ly9kYXRhLWFwaS5iaW5hbmNlLnZpc2lvbi9hcGkvdjMva2xpbmVz").decode()
 
 def wait_for_exact_close():
-    """Если запущено в :13, :28, :43 или :58, ждёт ровного закрытия 15m свечи (+3 сек)."""
     now = time.time()
-    rem = 900 - (now % 900)
-    if 0 < rem <= 180:
-        print(f"Ждём закрытия 15m свечи: {round(rem + 3.0, 1)} сек...", flush=True)
+    rem = 3600 - (now % 3600)
+    if 0 < rem <= 240:
+        print(f"Ждём закрытия 1H свечи: {round(rem + 3.0, 1)} сек...", flush=True)
         time.sleep(rem + 3.0)
 
 def fmt_price(val: float) -> str:
@@ -74,62 +79,62 @@ def send_telegram(text: str):
 def get_closed_candles(symbol: str, limit: int = 100) -> list:
     now_ms = int(time.time() * 1000)
 
-    # 1. Основной источник: Bybit Spot (15m = '15')
+    # 1. Bybit Linear Perpetual (как на скриншотах .P)
     try:
         params = {
-            "category": "spot",
+            "category": "linear",
             "symbol": symbol,
-            "interval": "15",
+            "interval": "60",
             "limit": limit
         }
         resp = requests.get(BYBIT_URL, params=params, timeout=10).json()
         raw_list = resp.get("result", {}).get("list", [])
-        if len(raw_list) > 30:
+        if len(raw_list) > 40:
             candles = []
             for item in reversed(raw_list):
                 it = iter(item)
                 open_ms = int(next(it))
-                # Берём строго полностью закрытые 15-минутные свечи (900 000 мс)
-                if open_ms + 900_000 <= now_ms:
+                if open_ms + 3600_000 <= now_ms:
                     candles.append({
                         "time": open_ms,
                         "open": float(next(it)),
                         "high": float(next(it)),
                         "low": float(next(it)),
-                        "close": float(next(it))
+                        "close": float(next(it)),
+                        "volume": float(next(it))
                     })
-            if len(candles) > 30:
+            if len(candles) > 40:
                 return candles
     except Exception:
         pass
 
-    # 2. Резервный источник: Binance Vision
+    # 2. Резерв: Binance Vision
     try:
         resp = requests.get(
             BINANCE_URL,
             params={"symbol": symbol, "interval": INTERVAL, "limit": limit},
             timeout=10
         ).json()
-        if isinstance(resp, list) and len(resp) > 30:
+        if isinstance(resp, list) and len(resp) > 40:
             candles = []
             for item in resp:
                 it = iter(item)
                 open_ms = int(next(it))
-                if open_ms + 900_000 <= now_ms:
+                if open_ms + 3600_000 <= now_ms:
                     candles.append({
                         "time": open_ms,
                         "open": float(next(it)),
                         "high": float(next(it)),
                         "low": float(next(it)),
-                        "close": float(next(it))
+                        "close": float(next(it)),
+                        "volume": float(next(it))
                     })
-            if len(candles) > 30:
+            if len(candles) > 40:
                 return candles
     except Exception as e:
         print(f"Ошибка загрузки {symbol}: {e}", flush=True)
 
     return []
-
 def calc_ema(closes: list, period: int) -> list:
     n = len(closes)
     res = list(0.0 for _ in range(n))
@@ -148,6 +153,41 @@ def calc_sma(closes: list, period: int) -> list:
         res[i] = sum(closes[i - period + 1 : i + 1]) / period
     return res
 
+def calc_adx(candles: list, period: int = 14) -> float:
+    n = len(candles)
+    if n < period * 2:
+        return 0.0
+    trs, plus_dm, minus_dm = [], [], []
+    for i in range(1, n):
+        h, l = candles[i].get("high"), candles[i].get("low")
+        ph, pl, pc = candles[i - 1].get("high"), candles[i - 1].get("low"), candles[i - 1].get("close")
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+        up = h - ph
+        dn = pl - l
+        plus_dm.append(up if (up > dn and up > 0) else 0.0)
+        minus_dm.append(dn if (dn > up and dn > 0) else 0.0)
+
+    atr = sum(trs[:period])
+    pdm = sum(plus_dm[:period])
+    mdm = sum(minus_dm[:period])
+    dxs = []
+
+    for i in range(period, len(trs)):
+        atr = atr - (atr / period) + trs[i]
+        pdm = pdm - (pdm / period) + plus_dm[i]
+        mdm = mdm - (mdm / period) + minus_dm[i]
+        pdi = 100.0 * (pdm / atr) if atr > 0 else 0.0
+        mdi = 100.0 * (mdm / atr) if atr > 0 else 0.0
+        dx = 100.0 * abs(pdi - mdi) / (pdi + mdi) if (pdi + mdi) > 0 else 0.0
+        dxs.append(dx)
+
+    if len(dxs) < period:
+        return 0.0
+    adx = sum(dxs[:period]) / period
+    for dx in dxs[period:]:
+        adx = (adx * (period - 1) + dx) / period
+    return round(adx, 1)
+
 def main():
     wait_for_exact_close()
     now_str = datetime.now(ALMATY_TZ).strftime("%d.%m %H:%M")
@@ -160,57 +200,65 @@ def main():
 
     for sym in SYMBOLS:
         candles = get_closed_candles(sym, limit=100)
-        if len(candles) < 30:
+        if len(candles) < 40:
             continue
 
         closes = list(c.get("close") for c in candles)
         ema9 = calc_ema(closes, FAST_EMA_PERIOD)
         sma13 = calc_sma(closes, SLOW_SMA_PERIOD)
+        adx_val = calc_adx(candles, 14)
 
         prev_ema, last_ema = ema9[-2], ema9[-1]
         prev_sma, last_sma = sma13[-2], sma13[-1]
         last_c = candles[-1]
         last_close = last_c.get("close")
 
-        candle_time_str = datetime.fromtimestamp((last_c.get("time") + 900_000) / 1000, tz=ALMATY_TZ).strftime("%H:%M")
+        avg_vol = sum(c.get("volume") for c in candles[-11:-1]) / 10.0
+        vol_ratio = round(last_c.get("volume") / avg_vol, 2) if avg_vol > 0 else 0.0
+
+        spread_pct = round(abs(last_ema - last_sma) / last_sma * 100, 3)
+        candle_time_str = datetime.fromtimestamp((last_c.get("time") + 3600_000) / 1000, tz=ALMATY_TZ).strftime("%H:%M")
 
         cross_up = (prev_ema <= prev_sma) and (last_ema > last_sma)
         cross_down = (prev_ema >= prev_sma) and (last_ema < last_sma)
 
-        candle_key = f"{sym}_15M_CROSS_{last_c.get('time')}"
+        is_clean_trend = (adx_val >= MIN_ADX) and (spread_pct >= MIN_SPREAD_PCT) and (vol_ratio >= VOL_MULT)
+        candle_key = f"{sym}_1H_CROSS_{last_c.get('time')}"
 
-        if cross_up and candle_key not in state:
+        if cross_up and is_clean_trend and candle_key not in state:
             state.update({candle_key: now_ts})
             card = (
-                f"🟢➕ <b>{sym} (15M) — ПЛЮСИК ВВЕРХ!</b>\n"
+                f"🟢➕ <b>{sym}.P (1H) — ЧИСТЫЙ ПЛЮСИК ВВЕРХ!</b>\n"
                 f"📈 EMA {FAST_EMA_PERIOD} (<code>{fmt_price(last_ema)}</code>) > MA {SLOW_SMA_PERIOD} (<code>{fmt_price(last_sma)}</code>)\n"
-                f"💰 Закрытие свечи ({candle_time_str}): <code>{fmt_price(last_close)}</code>"
+                f"💰 Закрытие ({candle_time_str}): <code>{fmt_price(last_close)}</code>\n"
+                f"📊 Сила тренда ADX: <b>{adx_val}</b> | Объём: <b>{vol_ratio}x</b>"
             )
             signals.append(card)
-            print(f"[{now_str}] {sym}: ПЛЮС ВВЕРХ (свеча {candle_time_str})", flush=True)
+            print(f"[{now_str}] {sym}: ПЛЮС ВВЕРХ (ADX {adx_val})", flush=True)
 
-        elif cross_down and candle_key not in state:
+        elif cross_down and is_clean_trend and candle_key not in state:
             state.update({candle_key: now_ts})
             card = (
-                f"🔴➕ <b>{sym} (15M) — ПЛЮСИК ВНИЗ!</b>\n"
+                f"🔴➕ <b>{sym}.P (1H) — ЧИСТЫЙ ПЛЮСИК ВНИЗ!</b>\n"
                 f"📉 EMA {FAST_EMA_PERIOD} (<code>{fmt_price(last_ema)}</code>) < MA {SLOW_SMA_PERIOD} (<code>{fmt_price(last_sma)}</code>)\n"
-                f"💰 Закрытие свечи ({candle_time_str}): <code>{fmt_price(last_close)}</code>"
+                f"💰 Закрытие ({candle_time_str}): <code>{fmt_price(last_close)}</code>\n"
+                f"📊 Сила тренда ADX: <b>{adx_val}</b> | Объём: <b>{vol_ratio}x</b>"
             )
             signals.append(card)
-            print(f"[{now_str}] {sym}: ПЛЮС ВНИЗ (свеча {candle_time_str})", flush=True)
+            print(f"[{now_str}] {sym}: ПЛЮС ВНИЗ (ADX {adx_val})", flush=True)
         else:
-            pos = "EMA9 > MA13" if last_ema > last_sma else "EMA9 < MA13"
-            print(f"[{now_str}] {sym}: свеча {candle_time_str}, нет пересечения ({pos})", flush=True)
+            status = "ПИЛА отфильтрована" if (cross_up or cross_down) else "нет пересечения"
+            print(f"[{now_str}] {sym}: {status} (ADX={adx_val}, spread={spread_pct}%, vol={vol_ratio}x)", flush=True)
 
         time.sleep(0.15)
 
     save_state(state)
 
     if signals:
-        header = f"➕ <b>ПЕРЕСЕЧЕНИЕ MA/EMA 13/9 (15M) | {now_str}</b>\n\n"
+        header = f"➕ <b>ПЕРЕСЕЧЕНИЕ MA/EMA 13/9 (1H) | {now_str}</b>\n\n"
         send_telegram(header + "\n\n".join(signals))
     else:
-        print(f"[{now_str}] Новых плюсиков по 12 монетам нет.", flush=True)
+        print(f"[{now_str}] Чистых сигналов по 13 монетам нет.", flush=True)
 
 if __name__ == "__main__":
     main()
