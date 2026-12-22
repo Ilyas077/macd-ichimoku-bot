@@ -15,14 +15,14 @@ SYMBOLS = (
     "SUIUSDT", "TAOUSDT", "HYPEUSDT"
 )
 
-INTERVAL = "1h"             # Часовой график (как на скриншотах)
+INTERVAL = "1h"             # Часовой график (как на твоих скриншотах)
 FAST_EMA_PERIOD = 9         # Зелёная линия (EMA 9)
 SLOW_SMA_PERIOD = 13        # Синяя линия (SMA 13)
 
-# --- Фильтры от пилы (боковика) ---
-MIN_ADX = 20.0              # Ниже 20 на графике горизонтальный флэт (пила)
-MIN_SPREAD_PCT = 0.08       # Минимальный зазор между EMA 9 и MA 13 после пересечения (%)
-VOL_MULT = 1.05             # Объём свечи не ниже среднего за 10 часов
+# --- Главный фильтр: наклон синей линии MA 13 (независимо от зазора) ---
+CHECK_MA_SLOPE = True       # True = синяя MA 13 должна смотреть вверх для лонга и вниз для шорта
+MIN_ADX = 14.0              # Лёгкая защита от полного штиля (можно поставить 0, чтобы отключить)
+VOL_MULT = 0.85             # Отсекает только совсем «мёртвые» свечи без объёма
 
 STATE_FILE = "state.json"
 ALMATY_TZ = timezone(timedelta(hours=5))
@@ -33,6 +33,7 @@ BYBIT_URL = base64.b64decode("aHR0cHM6Ly9hcGkuYnliaXQuY29tL3Y1L21hcmtldC9rbGluZQ
 BINANCE_URL = base64.b64decode("aHR0cHM6Ly9kYXRhLWFwaS5iaW5hbmNlLnZpc2lvbi9hcGkvdjMva2xpbmVz").decode()
 
 def wait_for_exact_close():
+    """Ждёт ровного закрытия часовой свечи (+3 сек), если запуск пришёл в :58."""
     now = time.time()
     rem = 3600 - (now % 3600)
     if 0 < rem <= 240:
@@ -79,7 +80,7 @@ def send_telegram(text: str):
 def get_closed_candles(symbol: str, limit: int = 100) -> list:
     now_ms = int(time.time() * 1000)
 
-    # 1. Bybit Linear Perpetual (как на скриншотах .P)
+    # 1. Bybit Linear Perpetual (.P)
     try:
         params = {
             "category": "linear",
@@ -216,46 +217,53 @@ def main():
         avg_vol = sum(c.get("volume") for c in candles[-11:-1]) / 10.0
         vol_ratio = round(last_c.get("volume") / avg_vol, 2) if avg_vol > 0 else 0.0
 
-        spread_pct = round(abs(last_ema - last_sma) / last_sma * 100, 3)
         candle_time_str = datetime.fromtimestamp((last_c.get("time") + 3600_000) / 1000, tz=ALMATY_TZ).strftime("%H:%M")
 
+        # 1. Факт пересечения (белый плюсик +)
         cross_up = (prev_ema <= prev_sma) and (last_ema > last_sma)
         cross_down = (prev_ema >= prev_sma) and (last_ema < last_sma)
 
-        is_clean_trend = (adx_val >= MIN_ADX) and (spread_pct >= MIN_SPREAD_PCT) and (vol_ratio >= VOL_MULT)
+        # 2. Наклон самой синей линии MA 13 (главный фильтр от горизонтальной пилы)
+        ma_slope_up = (last_sma > prev_sma) if CHECK_MA_SLOPE else True
+        ma_slope_down = (last_sma < prev_sma) if CHECK_MA_SLOPE else True
+
+        base_ok = (adx_val >= MIN_ADX) and (vol_ratio >= VOL_MULT)
         candle_key = f"{sym}_1H_CROSS_{last_c.get('time')}"
 
-        if cross_up and is_clean_trend and candle_key not in state:
+        if cross_up and ma_slope_up and base_ok and candle_key not in state:
             state.update({candle_key: now_ts})
             card = (
-                f"🟢➕ <b>{sym}.P (1H) — ЧИСТЫЙ ПЛЮСИК ВВЕРХ!</b>\n"
-                f"📈 EMA {FAST_EMA_PERIOD} (<code>{fmt_price(last_ema)}</code>) > MA {SLOW_SMA_PERIOD} (<code>{fmt_price(last_sma)}</code>)\n"
+                f"🟢➕ <b>{sym}.P (1H) — ПЛЮСИК ВВЕРХ + НАКЛОН MA13!</b>\n"
+                f"📈 EMA {FAST_EMA_PERIOD} (<code>{fmt_price(last_ema)}</code>) > MA {SLOW_SMA_PERIOD} (<code>{fmt_price(last_sma)}</code> ↗️)\n"
                 f"💰 Закрытие ({candle_time_str}): <code>{fmt_price(last_close)}</code>\n"
-                f"📊 Сила тренда ADX: <b>{adx_val}</b> | Объём: <b>{vol_ratio}x</b>"
+                f"📊 ADX: <b>{adx_val}</b> | Объём: <b>{vol_ratio}x</b>"
             )
             signals.append(card)
-            print(f"[{now_str}] {sym}: ПЛЮС ВВЕРХ (ADX {adx_val})", flush=True)
+            print(f"[{now_str}] {sym}: ПЛЮС ВВЕРХ + наклон MA13 (ADX {adx_val})", flush=True)
 
-        elif cross_down and is_clean_trend and candle_key not in state:
+        elif cross_down and ma_slope_down and base_ok and candle_key not in state:
             state.update({candle_key: now_ts})
             card = (
-                f"🔴➕ <b>{sym}.P (1H) — ЧИСТЫЙ ПЛЮСИК ВНИЗ!</b>\n"
-                f"📉 EMA {FAST_EMA_PERIOD} (<code>{fmt_price(last_ema)}</code>) < MA {SLOW_SMA_PERIOD} (<code>{fmt_price(last_sma)}</code>)\n"
+                f"🔴➕ <b>{sym}.P (1H) — ПЛЮСИК ВНИЗ + НАКЛОН MA13!</b>\n"
+                f"📉 EMA {FAST_EMA_PERIOD} (<code>{fmt_price(last_ema)}</code>) < MA {SLOW_SMA_PERIOD} (<code>{fmt_price(last_sma)}</code> ↘️)\n"
                 f"💰 Закрытие ({candle_time_str}): <code>{fmt_price(last_close)}</code>\n"
-                f"📊 Сила тренда ADX: <b>{adx_val}</b> | Объём: <b>{vol_ratio}x</b>"
+                f"📊 ADX: <b>{adx_val}</b> | Объём: <b>{vol_ratio}x</b>"
             )
             signals.append(card)
-            print(f"[{now_str}] {sym}: ПЛЮС ВНИЗ (ADX {adx_val})", flush=True)
+            print(f"[{now_str}] {sym}: ПЛЮС ВНИЗ + наклон MA13 (ADX {adx_val})", flush=True)
         else:
-            status = "ПИЛА отфильтрована" if (cross_up or cross_down) else "нет пересечения"
-            print(f"[{now_str}] {sym}: {status} (ADX={adx_val}, spread={spread_pct}%, vol={vol_ratio}x)", flush=True)
+            if cross_up or cross_down:
+                reason = f"MA13 без наклона ({fmt_price(prev_sma)} -> {fmt_price(last_sma)})" if not (ma_slope_up or ma_slope_down) else f"ADX={adx_val}/vol={vol_ratio}"
+                print(f"[{now_str}] {sym}: плюсик отфильтрован ({reason})", flush=True)
+            else:
+                print(f"[{now_str}] {sym}: свеча {candle_time_str}, нет пересечения", flush=True)
 
         time.sleep(0.15)
 
     save_state(state)
 
     if signals:
-        header = f"➕ <b>ПЕРЕСЕЧЕНИЕ MA/EMA 13/9 (1H) | {now_str}</b>\n\n"
+        header = f"➕ <b>СИГНАЛЫ MA/EMA 13/9 (1H) | {now_str}</b>\n\n"
         send_telegram(header + "\n\n".join(signals))
     else:
         print(f"[{now_str}] Чистых сигналов по 13 монетам нет.", flush=True)
