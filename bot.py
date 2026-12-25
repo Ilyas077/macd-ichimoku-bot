@@ -12,7 +12,8 @@ SYMBOLS = (
 
 DEPOSIT = 10000.0           # Начальный депозит ($)
 RISK_PCT = 1.0              # Риск на 1 сделку (1% = 100$)
-RR_RATIO = 3.0              # Тейк-профит 1 к 3
+RR_RATIO = 2.0              # Тейк-профит 1 к 2
+
 
 BINANCE_URL = base64.b64decode("aHR0cHM6Ly9kYXRhLWFwaS5iaW5hbmNlLnZpc2lvbi9hcGkvdjMva2xpbmVz").decode()
 
