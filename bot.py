@@ -3,6 +3,7 @@ import time
 import base64
 import requests
 import pandas as pd
+import numpy as np
 
 SYMBOLS = (
     "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT",
@@ -13,7 +14,6 @@ SYMBOLS = (
 DEPOSIT = 10000.0           # Начальный депозит ($)
 RISK_PCT = 1.0              # Риск на 1 сделку (1% = 100$)
 RR_RATIO = 2.0              # Тейк-профит 1 к 2
-
 
 BINANCE_URL = base64.b64decode("aHR0cHM6Ly9kYXRhLWFwaS5iaW5hbmNlLnZpc2lvbi9hcGkvdjMva2xpbmVz").decode()
 
@@ -54,25 +54,28 @@ def download_year_1h(symbol: str) -> pd.DataFrame:
     df = pd.DataFrame(all_rows, columns=("ts", "open", "high", "low", "close", "vol"))
     df = df.drop_duplicates(subset=["ts"]).sort_values("ts").reset_index(drop=True)
 
-    df["ema50"] = df["close"].ewm(span=50, adjust=False).mean()
-    df["vol_sma"] = df["vol"].rolling(15).mean()
+    df["ema9"] = df["close"].ewm(span=9, adjust=False).mean()
+    df["sma13"] = df["close"].rolling(13).mean()
 
     h, l, c = df["high"], df["low"], df["close"]
     tr = pd.concat((h - l, (h - c.shift()).abs(), (l - c.shift()).abs()), axis=1).max(axis=1)
     df["atr"] = tr.ewm(alpha=1/14, adjust=False).mean()
 
+    up, dn = h.diff(), -l.diff()
+    pdi = 100 * pd.Series(np.where((up > dn) & (up > 0), up, 0.0)).ewm(alpha=1/14, adjust=False).mean() / df["atr"].replace(0, 1e-9)
+    mdi = 100 * pd.Series(np.where((dn > up) & (dn > 0), dn, 0.0)).ewm(alpha=1/14, adjust=False).mean() / df["atr"].replace(0, 1e-9)
+    df["adx"] = (100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, 1e-9)).ewm(alpha=1/14, adjust=False).mean()
+    df["vol_sma"] = df["vol"].rolling(10).mean()
+
     return df.dropna().reset_index(drop=True)
-def backtest_3_candles(df: pd.DataFrame, mode: str = "CONTINUATION"):
-    """
-    mode='CONTINUATION' -> Вход по тренду после 3 однонаправленных свечей на объёме (выше/ниже EMA 50).
-    mode='REVERSAL' -> Вход в откат (разворот) после 3 свечей подряд.
-    """
+def backtest_cross_1h(df: pd.DataFrame, min_adx: float, sl_atr_mult: float = 2.0):
     results = []
     in_trade = False
     side, entry, sl, tp = None, 0.0, 0.0, 0.0
 
-    for i in range(3, len(df)):
+    for i in range(1, len(df)):
         row = df.iloc[i]
+        prev = df.iloc[i - 1]
 
         if in_trade:
             h, l = float(row["high"]), float(row["low"])
@@ -92,44 +95,32 @@ def backtest_3_candles(df: pd.DataFrame, mode: str = "CONTINUATION"):
                     in_trade = False
             continue
 
-        c1, c2, c3 = df.iloc[i - 2], df.iloc[i - 1], df.iloc[i]
-        o1, cl1 = float(c1["open"]), float(c1["close"])
-        o2, cl2 = float(c2["open"]), float(c2["close"])
-        o3, cl3 = float(c3["open"]), float(c3["close"])
+        p_ema, l_ema = float(prev["ema9"]), float(row["ema9"])
+        p_sma, l_sma = float(prev["sma13"]), float(row["sma13"])
+        adx_val = float(row["adx"])
+        vol_ok = float(row["vol"]) >= float(row["vol_sma"]) * 0.85
 
-        b1, b2, b3 = abs(cl1 - o1), abs(cl2 - o2), abs(cl3 - o3)
-        atr3 = float(c3["atr"])
-        vol_ok = float(c3["vol"]) >= float(c3["vol_sma"]) * 1.1
-        ema50 = float(c3["ema50"])
+        cross_up = (p_ema <= p_sma) and (l_ema > l_sma) and (l_sma > p_sma)
+        cross_dn = (p_ema >= p_sma) and (l_ema < l_sma) and (l_sma < p_sma)
 
-        # 3 зелёные свечи подряд (каждая закрывается выше предыдущей, тело 3-й >= 0.6 ATR)
-        three_green = (cl1 > o1) and (cl2 > o2) and (cl3 > o3) and (cl2 > cl1) and (cl3 > cl2) and (b3 >= atr3 * 0.6) and vol_ok
-        # 3 красные свечи подряд
-        three_red = (cl1 < o1) and (cl2 < o2) and (cl3 < o3) and (cl2 < cl1) and (cl3 < cl2) and (b3 >= atr3 * 0.6) and vol_ok
+        if adx_val >= min_adx and vol_ok:
+            atr_val = float(row["atr"])
+            risk = atr_val * sl_atr_mult
+            if risk <= 0:
+                continue
 
-        risk = atr3 * 2.0
-        if risk <= 0:
-            continue
-
-        if mode == "CONTINUATION":
-            if three_green and cl3 > ema50:
-                in_trade, side, entry = True, "LONG", cl3
+            if cross_up:
+                in_trade = True
+                side = "LONG"
+                entry = float(row["close"])
                 sl = entry - risk
                 tp = entry + risk * RR_RATIO
-            elif three_red and cl3 < ema50:
-                in_trade, side, entry = True, "SHORT", cl3
+            elif cross_dn:
+                in_trade = True
+                side = "SHORT"
+                entry = float(row["close"])
                 sl = entry + risk
                 tp = entry - risk * RR_RATIO
-
-        elif mode == "REVERSAL":
-            if three_green:
-                in_trade, side, entry = True, "SHORT", cl3
-                sl = entry + risk
-                tp = entry - risk * RR_RATIO
-            elif three_red:
-                in_trade, side, entry = True, "LONG", cl3
-                sl = entry - risk
-                tp = entry + risk * RR_RATIO
 
     total = len(results)
     if total == 0:
@@ -141,7 +132,7 @@ def backtest_3_candles(df: pd.DataFrame, mode: str = "CONTINUATION"):
 
 def run_test():
     risk_usd = DEPOSIT * (RISK_PCT / 100.0)
-    print(f"=== ТЕСТ «3 ИМПУЛЬСНЫЕ СВЕЧИ» (1H) ЗА 1 ГОД | RR 1:{RR_RATIO} | ДЕПОЗИТ {DEPOSIT}$ ===", flush=True)
+    print(f"=== ТЕСТ ПЕРЕСЕЧЕНИЯ EMA 9 / MA 13 (1H) ЗА 1 ГОД | RR 1:{RR_RATIO} | ДЕПОЗИТ {DEPOSIT}$ ===", flush=True)
 
     data_map = {}
     for sym in SYMBOLS:
@@ -149,14 +140,14 @@ def run_test():
         if not df.empty:
             data_map[sym] = df
 
-    for mode, title in (("CONTINUATION", "1. ПРОДОЛЖЕНИЕ ТРЕНДА (вход по 3 свечам + EMA50)"), ("REVERSAL", "2. КОНТРТРЕНД / ОТКАТ (вход против 3 свечей)")):
-        print(f"\n--- {title} ---", flush=True)
+    for min_adx in (0.0, 14.0, 20.0):
+        print(f"\n--- РЕЖИМ ФИЛЬТРА: ADX >= {min_adx} + НАКЛОН MA 13 ---", flush=True)
         total_r = 0.0
         total_trades = 0
         coin_stats = []
 
         for sym, df in data_map.items():
-            cnt, wr, net_r = backtest_3_candles(df, mode=mode)
+            cnt, wr, net_r = backtest_cross_1h(df, min_adx=min_adx, sl_atr_mult=2.0)
             total_r += net_r
             total_trades += cnt
             profit_usd = round(net_r * risk_usd, 1)
@@ -168,7 +159,7 @@ def run_test():
             print(f"{sym:10s} | Сделок: {cnt:3d} | WR: {wr:4.1f}% | Итог: {mark}{net_r:5.1f}R ({mark}{p_usd}$)", flush=True)
 
         total_usd = round(total_r * risk_usd, 1)
-        print(f"ИТОГО ПО ПОРТФЕЛЮ: {total_trades} сделок | {round(total_r, 1):+}R | Прибыль: {total_usd:+}$ (с 10 000$)", flush=True)
+        print(f"ИТОГО ПО ПОРТФЕЛЮ (ADX >= {min_adx}): {total_trades} сделок | {round(total_r, 1):+}R | Прибыль: {total_usd:+}$ (с 10 000$)", flush=True)
 
 if __name__ == "__main__":
     run_test()
