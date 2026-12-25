@@ -4,9 +4,10 @@ import requests
 import pandas as pd
 
 DEPOSIT = 10000.0
-RISK_PCT = 0.3                  # $30 риск на сделку
-FORCE_RR = 2.0                  # Единый тейк 1:2 (+$60 прибыль с тейка)
-MAX_SIGNALS_PER_SESSION = 5     # Не больше 5 сделок на Европу и 5 на Америку
+RISK_PCT = 0.25                 # $25 риск на сделку (+$50 с тейка 1:2)
+FORCE_RR = 2.0                  # Единый тейк 1:2
+MAX_SIGNALS_PER_SESSION = 3     # Не больше 3 сделок на Европу и 3 на Америку
+
 
 HOLIDAYS = ((12, 25), (1, 1))
 
