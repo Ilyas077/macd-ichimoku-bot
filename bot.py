@@ -10,9 +10,13 @@ SYMBOLS = (
     "SUIUSDT", "TAOUSDT", "HYPEUSDT", "DOGEUSDT", "LINKUSDT"
 )
 
+DEPOSIT = 10000.0
+RISK_PCT = 1.0
+
 BINANCE_URL = base64.b64decode("aHR0cHM6Ly9kYXRhLWFwaS5iaW5hbmNlLnZpc2lvbi9hcGkvdjMva2xpbmVz").decode()
 
-def download_year_15m(symbol: str) -> pd.DataFrame:
+def download_year_4h(symbol: str) -> pd.DataFrame:
+    """Скачивает ~2 190 свечей (4H) за последние 365 дней."""
     end_ms = int(time.time() * 1000)
     start_ms = end_ms - 365 * 24 * 3600 * 1000
     all_rows = []
@@ -22,7 +26,7 @@ def download_year_15m(symbol: str) -> pd.DataFrame:
         try:
             r = requests.get(
                 BINANCE_URL,
-                params={"symbol": symbol, "interval": "15m", "startTime": cur_start, "limit": 1000},
+                params={"symbol": symbol, "interval": "4h", "startTime": cur_start, "limit": 1000},
                 timeout=15
             ).json()
             if not isinstance(r, list) or len(r) == 0:
@@ -37,157 +41,155 @@ def download_year_15m(symbol: str) -> pd.DataFrame:
                     float(next(it)),
                     float(next(it))
                 ))
-            cur_start = all_rows[-1][0] + 900_000
+            cur_start = all_rows[-1][0] + 14400_000
             time.sleep(0.05)
         except Exception as e:
             print(f"Ошибка загрузки {symbol}: {e}", flush=True)
             break
 
-    if len(all_rows) < 2000:
+    if len(all_rows) < 500:
         return pd.DataFrame()
 
     df = pd.DataFrame(all_rows, columns=("ts", "open", "high", "low", "close", "vol"))
     df = df.drop_duplicates(subset=["ts"]).sort_values("ts").reset_index(drop=True)
-    df["dt"] = pd.to_datetime(df["ts"], unit="ms", utc=True)
-    df["date"] = df["dt"].dt.date
-    df["hour"] = df["dt"].dt.hour
-    df["ema200"] = df["close"].ewm(span=200, adjust=False).mean()
-    df["vol_sma"] = df["vol"].rolling(20).mean()
-    print(f"{symbol}: загружено {len(df)} свечей.", flush=True)
-    return df
-def test_us_session(df: pd.DataFrame, mode: str, min_rng_pct: float, max_rng_pct: float, rr: float, use_trend: bool, use_vol: bool):
+    df["ema50"] = df["close"].ewm(span=50, adjust=False).mean()
+
+    h, l, c = df["high"], df["low"], df["close"]
+    tr = pd.concat((h - l, (h - c.shift()).abs(), (l - c.shift()).abs()), axis=1).max(axis=1)
+    df["atr"] = tr.ewm(alpha=1/14, adjust=False).mean()
+    return df.dropna().reset_index(drop=True)
+def backtest_4h_liquidity(df: pd.DataFrame, mode: str, rr: float, swing_len: int = 4, use_ema: bool = False):
     """
-    Европа (базовый диапазон): 07:00 - 12:59 UTC (12:00 - 17:59 Алматы).
-    Америка (торговое окно): 13:00 - 16:59 UTC (18:00 - 21:59 Алматы).
+    Находит неснятые полки ликвидности (Swing High / Swing Low) на 4H.
+    mode='SWEEP' -> цена снимает полку тенью и закрывается обратно (разворот).
+    mode='BREAKOUT' -> цена пробивает полку телом свечи (импульс).
     """
+    highs = list(df["high"])
+    lows = list(df["low"])
+    opens = list(df["open"])
+    closes = list(df["close"])
+    ema50s = list(df["ema50"])
+    atrs = list(df["atr"])
+
+    active_highs = []  # Список неснятых верхних полок (price, bar_idx)
+    active_lows = []   # Список неснятых нижних полок (price, bar_idx)
+
     results = []
-    grouped = df.groupby("date")
+    in_trade = False
+    side, entry, sl, tp = None, 0.0, 0.0, 0.0
 
-    for _, day_df in grouped:
-        eu = day_df[(day_df["hour"] >= 7) & (day_df["hour"] < 13)]
-        us = day_df[(day_df["hour"] >= 13) & (day_df["hour"] < 21)]
-        if len(eu) < 20 or len(us) < 12:
-            continue
+    for i in range(swing_len * 2 + 1, len(df)):
+        # 1. Регистрируем новую подтверждённую полку ликвидности (swing_len баров назад)
+        cand_idx = i - swing_len
+        cand_h = highs[cand_idx]
+        cand_l = lows[cand_idx]
 
-        eu_high = float(eu["high"].max())
-        eu_low = float(eu["low"].min())
-        rng_pct = ((eu_high - eu_low) / eu_low) * 100.0
-        if rng_pct < min_rng_pct or rng_pct > max_rng_pct:
-            continue
+        if cand_h == max(highs[cand_idx - swing_len : cand_idx + swing_len + 1]):
+            active_highs.append((cand_h, cand_idx))
+        if cand_l == min(lows[cand_idx - swing_len : cand_idx + swing_len + 1]):
+            active_lows.append((cand_l, cand_idx))
 
-        trade = None
-        swept_high = False
-        swept_low = False
+        # Оставляем только свежие неснятые уровни (не старше 90 свечей = 15 дней)
+        active_highs = [(p, idx) for p, idx in active_highs if i - idx <= 90]
+        active_lows = [(p, idx) for p, idx in active_lows if i - idx <= 90]
 
-        for _, row in us.iterrows():
-            h, l, c, o = float(row["high"]), float(row["low"]), float(row["close"]), float(row["open"])
-            hr = int(row["hour"])
+        h, l, o, c = highs[i], lows[i], opens[i], closes[i]
+        atr = atrs[i]
+        ema50 = ema50s[i]
 
-            if trade is not None:
-                side, entry, sl, tp = trade
-                if side == "LONG":
-                    if l <= sl:
-                        results.append(-1.0)
-                        break
-                    elif h >= tp:
-                        results.append(rr)
-                        break
-                else:
-                    if h >= sl:
-                        results.append(-1.0)
-                        break
-                    elif l <= tp:
-                        results.append(rr)
-                        break
-                continue
+        # 2. Сопровождение открытой сделки
+        if in_trade:
+            if side == "LONG":
+                if l <= sl:
+                    results.append(-1.0)
+                    in_trade = False
+                elif h >= tp:
+                    results.append(rr)
+                    in_trade = False
+            else:
+                if h >= sl:
+                    results.append(-1.0)
+                    in_trade = False
+                elif l <= tp:
+                    results.append(rr)
+                    in_trade = False
 
-            # Ищем вход строго в окно 18:00 - 22:00 Алматы (13:00 - 16:59 UTC)
-            if hr >= 17:
-                break
+        # 3. Проверяем снятие / пробой верхних полок ликвидности
+        new_highs = []
+        for lvl, idx in active_highs:
+            if h > lvl:
+                # Ликвидность сверху снята! Удаляем полку из списка неснятых
+                if not in_trade and atr > 0:
+                    if mode == "SWEEP" and c < lvl and c < o:
+                        if not use_ema or c < ema50:
+                            in_trade, side, entry = True, "SHORT", c
+                            sl = max(h * 1.002, entry + atr * 1.5)
+                            tp = entry - (sl - entry) * rr
+                    elif mode == "BREAKOUT" and c > lvl and c > o:
+                        if not use_ema or c > ema50:
+                            in_trade, side, entry = True, "LONG", c
+                            sl = entry - atr * 2.0
+                            tp = entry + (entry - sl) * rr
+            else:
+                new_highs.append((lvl, idx))
+        active_highs = new_highs
 
-            vol_ok = (float(row["vol"]) >= float(row["vol_sma"]) * 1.1) if use_vol else True
-            up_trend = (c > float(row["ema200"])) if use_trend else True
-            dn_trend = (c < float(row["ema200"])) if use_trend else True
-
-            if mode == "BREAKOUT":
-                if c > eu_high and up_trend and vol_ok:
-                    entry = c
-                    sl = max(eu_low, entry - (eu_high - eu_low) * 0.75)
-                    risk = entry - sl
-                    if risk > 0:
-                        trade = ("LONG", entry, sl, entry + risk * rr)
-                elif c < eu_low and dn_trend and vol_ok:
-                    entry = c
-                    sl = min(eu_high, entry + (eu_high - eu_low) * 0.75)
-                    risk = sl - entry
-                    if risk > 0:
-                        trade = ("SHORT", entry, sl, entry - risk * rr)
-
-            elif mode == "SWEEP":
-                if h > eu_high:
-                    swept_high = True
-                if l < eu_low:
-                    swept_low = True
-
-                if swept_high and c < eu_high and c < o and dn_trend and vol_ok:
-                    entry = c
-                    sl = eu_high * 1.002
-                    risk = sl - entry
-                    if risk > 0:
-                        trade = ("SHORT", entry, sl, entry - risk * rr)
-                elif swept_low and c > eu_low and c > o and up_trend and vol_ok:
-                    entry = c
-                    sl = eu_low * 0.998
-                    risk = entry - sl
-                    if risk > 0:
-                        trade = ("LONG", entry, sl, entry + risk * rr)
+        # 4. Проверяем снятие / пробой нижних полок ликвидности
+        new_lows = []
+        for lvl, idx in active_lows:
+            if l < lvl:
+                # Ликвидность снизу снята! Удаляем полку из списка неснятых
+                if not in_trade and atr > 0:
+                    if mode == "SWEEP" and c > lvl and c > o:
+                        if not use_ema or c > ema50:
+                            in_trade, side, entry = True, "LONG", c
+                            sl = min(l * 0.998, entry - atr * 1.5)
+                            tp = entry + (entry - sl) * rr
+                    elif mode == "BREAKOUT" and c < lvl and c < o:
+                        if not use_ema or c < ema50:
+                            in_trade, side, entry = True, "SHORT", c
+                            sl = entry + atr * 2.0
+                            tp = entry - (sl - entry) * rr
+            else:
+                new_lows.append((lvl, idx))
+        active_lows = new_lows
 
     total = len(results)
-    if total < 25:
+    if total < 10:
         return 0, 0.0, -999.0
     wins = sum(1 for r in results if r > 0)
     wr = round((wins / total) * 100.0, 1)
-    net_r = round(sum(results) - total * 0.05, 1)
+    net_r = round(sum(results) - total * 0.06, 1)
     return total, wr, net_r
 
-def run_us_optimizer():
-    best_per_coin = []
+def run_4h_test():
+    risk_usd = DEPOSIT * (RISK_PCT / 100.0)
+    print("=== ГОДОВОЙ ТЕСТ ПОЛОК ЛИКВИДНОСТИ (4H SWING LIQUIDITY) ПО 15 МОНЕТАМ ===", flush=True)
 
+    data_map = {}
     for sym in SYMBOLS:
-        df = download_year_15m(sym)
-        if df.empty:
-            continue
+        df = download_year_4h(sym)
+        if not df.empty:
+            data_map[sym] = df
 
-        combos = []
-        for mode in ("BREAKOUT", "SWEEP"):
-            for min_r, max_r in ((0.4, 2.5), (0.6, 3.5), (0.8, 4.5)):
-                for rr in (1.5, 2.0, 2.5, 3.0):
-                    for use_trend in (True, False):
-                        for use_vol in (True, False):
-                            cnt, wr, net_r = test_us_session(df, mode, min_r, max_r, rr, use_trend, use_vol)
-                            if cnt >= 25:
-                                combos.append((net_r, wr, cnt, mode, f"{min_r}-{max_r}%", rr, use_trend, use_vol))
-
-        if combos:
-            combos.sort(key=lambda x: x[0], reverse=True)
-            best_per_coin.append((sym, combos[0]))
-
-    best_per_coin.sort(key=lambda x: x[1][0], reverse=True)
-
-    print("\n=== РЕЙТИНГ 15 МОНЕТ: АМЕРИКАНСКАЯ СЕССИЯ (18:00 - 22:00 АЛМАТЫ) ЗА 1 ГОД ===", flush=True)
-    total_plus_r = 0.0
-
-    for rank, (sym, c) in enumerate(best_per_coin, 1):
-        net_r, wr, cnt, mode, rng, rr, tr, vl = c
-        if net_r > 0:
-            total_plus_r += net_r
-        icon = "🟢" if net_r > 5 else ("🟡" if net_r > 0 else "🔴")
-        m_name = "Пробой Европы" if mode == "BREAKOUT" else "Sweep Европы"
-        tr_txt = "+EMA200" if tr else ""
-        vl_txt = "+Vol" if vl else ""
-        print(f"{rank:2d}. {icon} {sym:9s}: {net_r:+6.1f}R | WR {wr:4.1f}% ({cnt:3d} сд.) | {m_name} | Европа {rng} | RR 1:{rr} {tr_txt} {vl_txt}", flush=True)
-
-    print(f"\nИТОГО ПО ПЛЮСОВЫМ МОНЕТАМ (ВЕЧЕР 18:00-22:00): {round(total_plus_r, 1):+}R за год", flush=True)
+    for mode, label in (("SWEEP", "1. СНЯТИЕ ПОЛКИ ЛИКВИДНОСТИ (Ложный вынос -> Разворот)"), ("BREAKOUT", "2. ПРОБОЙ ПОЛКИ ЛИКВИДНОСТИ (Импульс по тренду)")):
+        for rr in (2.5, 3.5):
+            for use_ema in (False, True):
+                total_r = 0.0
+                total_tr = 0
+                plus_coins = []
+                for sym, df in data_map.items():
+                    cnt, wr, net_r = backtest_4h_liquidity(df, mode=mode, rr=rr, swing_len=4, use_ema=use_ema)
+                    if cnt >= 10:
+                        total_r += net_r
+                        total_tr += cnt
+                        if net_r > 0:
+                            plus_coins.append((net_r, sym, cnt, wr))
+                plus_coins.sort(reverse=True)
+                ema_txt = "+EMA50" if use_ema else "без EMA"
+                top_str = ", ".join(f"{s} ({r:+}R, WR {w}%)" for r, s, _, w in plus_coins[:5])
+                print(f"\n{label} | RR 1:{rr} ({ema_txt})", flush=True)
+                print(f"Итого: {total_tr} сд. | {round(total_r, 1):+}R ({round(total_r * risk_usd, 0):+}$) | Топ: {top_str or 'нет'}", flush=True)
 
 if __name__ == "__main__":
-    run_us_optimizer()
+    run_4h_test()
