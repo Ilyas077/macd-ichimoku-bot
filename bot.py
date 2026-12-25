@@ -10,9 +10,6 @@ SYMBOLS = (
     "SUIUSDT", "TAOUSDT", "HYPEUSDT", "DOGEUSDT", "LINKUSDT"
 )
 
-DEPOSIT = 10000.0
-RISK_PCT = 1.0
-
 BINANCE_URL = base64.b64decode("aHR0cHM6Ly9kYXRhLWFwaS5iaW5hbmNlLnZpc2lvbi9hcGkvdjMva2xpbmVz").decode()
 
 def download_year_15m(symbol: str) -> pd.DataFrame:
@@ -54,46 +51,37 @@ def download_year_15m(symbol: str) -> pd.DataFrame:
     df["dt"] = pd.to_datetime(df["ts"], unit="ms", utc=True)
     df["date"] = df["dt"].dt.date
     df["hour"] = df["dt"].dt.hour
-    df["ema21"] = df["close"].ewm(span=21, adjust=False).mean()
     df["ema200"] = df["close"].ewm(span=200, adjust=False).mean()
     df["vol_sma"] = df["vol"].rolling(20).mean()
-
-    h, l, c = df["high"], df["low"], df["close"]
-    tr = pd.concat((h - l, (h - c.shift()).abs(), (l - c.shift()).abs()), axis=1).max(axis=1)
-    df["atr"] = tr.ewm(alpha=1/14, adjust=False).mean()
-    return df.dropna().reset_index(drop=True)
-def test_morning_strategies(df: pd.DataFrame, strat: str, rr: float):
+    print(f"{symbol}: загружено {len(df)} свечей.", flush=True)
+    return df
+def test_us_session(df: pd.DataFrame, mode: str, min_rng_pct: float, max_rng_pct: float, rr: float, use_trend: bool, use_vol: bool):
     """
-    Окно 05:00 - 09:00 Алматы = 00:00 - 03:59 UTC.
-    Предшествующее окно поздней Америки = 20:00 - 23:59 UTC (01:00 - 04:59 Алматы).
+    Европа (базовый диапазон): 07:00 - 12:59 UTC (12:00 - 17:59 Алматы).
+    Америка (торговое окно): 13:00 - 16:59 UTC (18:00 - 21:59 Алматы).
     """
     results = []
-    dates = sorted(df["date"].unique())
+    grouped = df.groupby("date")
 
-    for idx in range(1, len(dates)):
-        prev_day = df[df["date"] == dates[idx - 1]]
-        cur_day = df[df["date"] == dates[idx]]
-
-        late_us = prev_day[prev_day["hour"] >= 20]
-        asia_open = cur_day[(cur_day["hour"] >= 0) & (cur_day["hour"] < 8)]
-        if len(late_us) < 12 or len(asia_open) < 16:
+    for _, day_df in grouped:
+        eu = day_df[(day_df["hour"] >= 7) & (day_df["hour"] < 13)]
+        us = day_df[(day_df["hour"] >= 13) & (day_df["hour"] < 21)]
+        if len(eu) < 20 or len(us) < 12:
             continue
 
-        us_high = float(late_us["high"].max())
-        us_low = float(late_us["low"].min())
-        rng_pct = ((us_high - us_low) / us_low) * 100.0
-        if rng_pct < 0.3 or rng_pct > 4.0:
+        eu_high = float(eu["high"].max())
+        eu_low = float(eu["low"].min())
+        rng_pct = ((eu_high - eu_low) / eu_low) * 100.0
+        if rng_pct < min_rng_pct or rng_pct > max_rng_pct:
             continue
 
         trade = None
-        swept_h, swept_l = False, False
+        swept_high = False
+        swept_low = False
 
-        for _, row in asia_open.iterrows():
+        for _, row in us.iterrows():
             h, l, c, o = float(row["high"]), float(row["low"]), float(row["close"]), float(row["open"])
             hr = int(row["hour"])
-            atr = float(row["atr"])
-            ema21, ema200 = float(row["ema21"]), float(row["ema200"])
-            vol_ok = float(row["vol"]) >= float(row["vol_sma"]) * 1.15
 
             if trade is not None:
                 side, entry, sl, tp = trade
@@ -113,92 +101,93 @@ def test_morning_strategies(df: pd.DataFrame, strat: str, rr: float):
                         break
                 continue
 
-            # Ищем вход только в первые 3.5 часа после 05:00 Алматы (00:00 - 03:29 UTC)
-            if hr >= 4:
+            # Ищем вход строго в окно 18:00 - 22:00 Алматы (13:00 - 16:59 UTC)
+            if hr >= 17:
                 break
 
-            if strat == "US_BREAKOUT":
-                if c > us_high and c > ema200 and vol_ok:
-                    sl = max(us_low, c - atr * 2.0)
-                    if c - sl > 0:
-                        trade = ("LONG", c, sl, c + (c - sl) * rr)
-                elif c < us_low and c < ema200 and vol_ok:
-                    sl = min(us_high, c + atr * 2.0)
-                    if sl - c > 0:
-                        trade = ("SHORT", c, sl, c - (sl - c) * rr)
+            vol_ok = (float(row["vol"]) >= float(row["vol_sma"]) * 1.1) if use_vol else True
+            up_trend = (c > float(row["ema200"])) if use_trend else True
+            dn_trend = (c < float(row["ema200"])) if use_trend else True
 
-            elif strat == "US_SWEEP":
-                if h > us_high:
-                    swept_h = True
-                if l < us_low:
-                    swept_l = True
-                if swept_h and c < us_high and c < o and c < ema200:
-                    sl = us_high * 1.002
-                    if sl - c > 0:
-                        trade = ("SHORT", c, sl, c - (sl - c) * rr)
-                elif swept_l and c > us_low and c > o and c > ema200:
-                    sl = us_low * 0.998
-                    if c - sl > 0:
-                        trade = ("LONG", c, sl, c + (c - sl) * rr)
+            if mode == "BREAKOUT":
+                if c > eu_high and up_trend and vol_ok:
+                    entry = c
+                    sl = max(eu_low, entry - (eu_high - eu_low) * 0.75)
+                    risk = entry - sl
+                    if risk > 0:
+                        trade = ("LONG", entry, sl, entry + risk * rr)
+                elif c < eu_low and dn_trend and vol_ok:
+                    entry = c
+                    sl = min(eu_high, entry + (eu_high - eu_low) * 0.75)
+                    risk = sl - entry
+                    if risk > 0:
+                        trade = ("SHORT", entry, sl, entry - risk * rr)
 
-            elif strat == "OPEN_DRIVE":
-                if hr == 0 and abs(c - o) >= atr * 1.1 and vol_ok:
-                    if c > o and c > ema200:
-                        sl = l - atr * 0.5
-                        trade = ("LONG", c, sl, c + (c - sl) * rr)
-                    elif c < o and c < ema200:
-                        sl = h + atr * 0.5
-                        trade = ("SHORT", c, sl, c - (sl - c) * rr)
+            elif mode == "SWEEP":
+                if h > eu_high:
+                    swept_high = True
+                if l < eu_low:
+                    swept_low = True
 
-            elif strat == "PULLBACK":
-                if c > ema200 and l <= ema21 * 1.002 and c > ema21 and c > o and vol_ok:
-                    sl = c - atr * 1.8
-                    trade = ("LONG", c, sl, c + (c - sl) * rr)
-                elif c < ema200 and h >= ema21 * 0.998 and c < ema21 and c < o and vol_ok:
-                    sl = c + atr * 1.8
-                    trade = ("SHORT", c, sl, c - (sl - c) * rr)
+                if swept_high and c < eu_high and c < o and dn_trend and vol_ok:
+                    entry = c
+                    sl = eu_high * 1.002
+                    risk = sl - entry
+                    if risk > 0:
+                        trade = ("SHORT", entry, sl, entry - risk * rr)
+                elif swept_low and c > eu_low and c > o and up_trend and vol_ok:
+                    entry = c
+                    sl = eu_low * 0.998
+                    risk = entry - sl
+                    if risk > 0:
+                        trade = ("LONG", entry, sl, entry + risk * rr)
 
     total = len(results)
-    if total < 20:
+    if total < 25:
         return 0, 0.0, -999.0
     wins = sum(1 for r in results if r > 0)
     wr = round((wins / total) * 100.0, 1)
     net_r = round(sum(results) - total * 0.05, 1)
     return total, wr, net_r
 
-def run_morning_tournament():
-    risk_usd = DEPOSIT * (RISK_PCT / 100.0)
-    print("=== ТУРНИР УТРЕННИХ СТРАТЕГИЙ (05:00 - 09:00 АЛМАТЫ) ЗА 365 ДНЕЙ ===", flush=True)
+def run_us_optimizer():
+    best_per_coin = []
 
-    data_map = {}
     for sym in SYMBOLS:
         df = download_year_15m(sym)
-        if not df.empty:
-            data_map[sym] = df
+        if df.empty:
+            continue
 
-    names = {
-        "US_BREAKOUT": "1. ПРОБОЙ КОРИДОРА АМЕРИКИ (05:00+)",
-        "US_SWEEP": "2. ЛОЖНЫЙ ВЫНОС АМЕРИКИ (Sweep 05:00+)",
-        "OPEN_DRIVE": "3. ИМПУЛЬС ОТКРЫТИЯ ДНЯ (05:00-06:00)",
-        "PULLBACK": "4. УТРЕННИЙ ОТКАТ К EMA 21 (05:00-09:00)"
-    }
+        combos = []
+        for mode in ("BREAKOUT", "SWEEP"):
+            for min_r, max_r in ((0.4, 2.5), (0.6, 3.5), (0.8, 4.5)):
+                for rr in (1.5, 2.0, 2.5, 3.0):
+                    for use_trend in (True, False):
+                        for use_vol in (True, False):
+                            cnt, wr, net_r = test_us_session(df, mode, min_r, max_r, rr, use_trend, use_vol)
+                            if cnt >= 25:
+                                combos.append((net_r, wr, cnt, mode, f"{min_r}-{max_r}%", rr, use_trend, use_vol))
 
-    for strat, title in names.items():
-        for rr in (2.0, 3.0):
-            total_r = 0.0
-            total_tr = 0
-            plus_coins = []
-            for sym, df in data_map.items():
-                cnt, wr, net_r = test_morning_strategies(df, strat, rr)
-                if cnt >= 20:
-                    total_r += net_r
-                    total_tr += cnt
-                    if net_r > 0:
-                        plus_coins.append((net_r, sym, cnt, wr))
-            plus_coins.sort(reverse=True)
-            top_str = ", ".join(f"{s} ({r:+}R, WR {w}%)" for r, s, _, w in plus_coins[:5])
-            print(f"\n{title} | RR 1:{rr}", flush=True)
-            print(f"Итого: {total_tr} сд. | {round(total_r, 1):+}R ({round(total_r * risk_usd, 0):+}$) | Топ монеты: {top_str or 'нет'}", flush=True)
+        if combos:
+            combos.sort(key=lambda x: x[0], reverse=True)
+            best_per_coin.append((sym, combos[0]))
+
+    best_per_coin.sort(key=lambda x: x[1][0], reverse=True)
+
+    print("\n=== РЕЙТИНГ 15 МОНЕТ: АМЕРИКАНСКАЯ СЕССИЯ (18:00 - 22:00 АЛМАТЫ) ЗА 1 ГОД ===", flush=True)
+    total_plus_r = 0.0
+
+    for rank, (sym, c) in enumerate(best_per_coin, 1):
+        net_r, wr, cnt, mode, rng, rr, tr, vl = c
+        if net_r > 0:
+            total_plus_r += net_r
+        icon = "🟢" if net_r > 5 else ("🟡" if net_r > 0 else "🔴")
+        m_name = "Пробой Европы" if mode == "BREAKOUT" else "Sweep Европы"
+        tr_txt = "+EMA200" if tr else ""
+        vl_txt = "+Vol" if vl else ""
+        print(f"{rank:2d}. {icon} {sym:9s}: {net_r:+6.1f}R | WR {wr:4.1f}% ({cnt:3d} сд.) | {m_name} | Европа {rng} | RR 1:{rr} {tr_txt} {vl_txt}", flush=True)
+
+    print(f"\nИТОГО ПО ПЛЮСОВЫМ МОНЕТАМ (ВЕЧЕР 18:00-22:00): {round(total_plus_r, 1):+}R за год", flush=True)
 
 if __name__ == "__main__":
-    run_morning_tournament()
+    run_us_optimizer()
