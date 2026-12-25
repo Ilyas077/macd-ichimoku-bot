@@ -1,24 +1,19 @@
-import os
 import time
 import base64
 import requests
 import pandas as pd
 
-SYMBOLS = (
-    "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT",
-    "LTCUSDT", "DASHUSDT", "AVAXUSDT", "UNIUSDT", "AAVEUSDT",
-    "SUIUSDT", "TAOUSDT", "HYPEUSDT", "DOGEUSDT", "LINKUSDT"
+NEW_SYMBOLS = (
+    "ICPUSDT", "SEIUSDT", "LDOUSDT", "ENAUSDT", "INJUSDT",
+    "JTOUSDT", "JUPUSDT", "TIAUSDT", "ZECUSDT"
 )
-
-DEPOSIT = 10000.0
-RISK_PCT = 1.0
 
 BINANCE_URL = base64.b64decode("aHR0cHM6Ly9kYXRhLWFwaS5iaW5hbmNlLnZpc2lvbi9hcGkvdjMva2xpbmVz").decode()
 
-def download_year_tf(symbol: str, interval: str) -> pd.DataFrame:
+def download_year(symbol: str, interval: str) -> pd.DataFrame:
     end_ms = int(time.time() * 1000)
     start_ms = end_ms - 365 * 24 * 3600 * 1000
-    step_ms = 3600_000 if interval == "1h" else 14400_000
+    step_ms = 900_000 if interval == "15m" else 14400_000
     all_rows = []
     cur_start = start_ms
 
@@ -44,7 +39,7 @@ def download_year_tf(symbol: str, interval: str) -> pd.DataFrame:
             cur_start = all_rows[-1][0] + step_ms
             time.sleep(0.05)
         except Exception as e:
-            print(f"Ошибка загрузки {symbol} ({interval}): {e}", flush=True)
+            print(f"Ошибка {symbol} ({interval}): {e}", flush=True)
             break
 
     if len(all_rows) < 500:
@@ -52,147 +47,171 @@ def download_year_tf(symbol: str, interval: str) -> pd.DataFrame:
 
     df = pd.DataFrame(all_rows, columns=("ts", "open", "high", "low", "close", "vol"))
     df = df.drop_duplicates(subset=["ts"]).sort_values("ts").reset_index(drop=True)
+    df["dt"] = pd.to_datetime(df["ts"], unit="ms", utc=True)
+    df["date"] = df["dt"].dt.date
+    df["hour"] = df["dt"].dt.hour
+    df["ema200"] = df["close"].ewm(span=200, adjust=False).mean()
     df["vol_sma"] = df["vol"].rolling(20).mean()
 
     h, l, c = df["high"], df["low"], df["close"]
     tr = pd.concat((h - l, (h - c.shift()).abs(), (l - c.shift()).abs()), axis=1).max(axis=1)
     df["atr"] = tr.ewm(alpha=1/14, adjust=False).mean()
     return df.dropna().reset_index(drop=True)
-def backtest_smart_liquidity(df: pd.DataFrame, rr: float, swing_len: int = 4, max_age: int = 120):
-    """
-    Отбирает только ЖИРНЫЕ пулы ликвидности (Smart Liquidity):
-    1. Двойные/ровные полки (Equal Highs / Equal Lows в пределах 0.25%)
-    2. Пики с аномальным объёмом (Volume >= 1.4x от среднего)
-    Торгует снятие (Sweep) с возвратом внутрь уровня.
-    """
-    highs = list(df["high"])
-    lows = list(df["low"])
-    opens = list(df["open"])
-    closes = list(df["close"])
-    vols = list(df["vol"])
-    vol_smas = list(df["vol_sma"])
-    atrs = list(df["atr"])
+def test_session_sweep(df: pd.DataFrame, base_s: int, base_e: int, tr_s: int, tr_e: int, min_r: float, max_r: float, rr: float, use_ema: bool, use_vol: bool):
+    results = []
+    for _, day_df in df.groupby("date"):
+        base_box = day_df[(day_df["hour"] >= base_s) & (day_df["hour"] < base_e)]
+        tr_box = day_df[(day_df["hour"] >= tr_s) & (day_df["hour"] < tr_e + 4)]
+        if len(base_box) < 20 or len(tr_box) < 12:
+            continue
 
-    raw_highs = []    # Все подтверждённые пики (price, idx)
-    raw_lows = []     # Все подтверждённые впадины (price, idx)
-    smart_highs = []  # Только жирные пулы сверху (price, idx, tag)
-    smart_lows = []   # Только жирные пулы снизу (price, idx, tag)
+        b_high, b_low = float(base_box["high"].max()), float(base_box["low"].min())
+        rng_pct = ((b_high - b_low) / b_low) * 100.0
+        if not (min_r <= rng_pct <= max_r):
+            continue
 
+        trade = None
+        swept_h, swept_l = False, False
+
+        for _, row in tr_box.iterrows():
+            h, l, c, o = float(row["high"]), float(row["low"]), float(row["close"]), float(row["open"])
+            hr = int(row["hour"])
+
+            if trade is not None:
+                side, entry, sl, tp = trade
+                if side == "LONG":
+                    if l <= sl:
+                        results.append(-1.0); break
+                    elif h >= tp:
+                        results.append(rr); break
+                else:
+                    if h >= sl:
+                        results.append(-1.0); break
+                    elif l <= tp:
+                        results.append(rr); break
+                continue
+
+            if hr >= tr_e:
+                break
+
+            vol_ok = (float(row["vol"]) >= float(row["vol_sma"]) * 1.1) if use_vol else True
+            up_ok = (c > float(row["ema200"])) if use_ema else True
+            dn_ok = (c < float(row["ema200"])) if use_ema else True
+
+            if h > b_high: swept_h = True
+            if l < b_low: swept_l = True
+
+            if swept_h and c < b_high and c < o and dn_ok and vol_ok:
+                sl = b_high * 1.002
+                if sl - c > 0:
+                    trade = ("SHORT", c, sl, c - (sl - c) * rr)
+            elif swept_l and c > b_low and c > o and up_ok and vol_ok:
+                sl = b_low * 0.998
+                if c - sl > 0:
+                    trade = ("LONG", c, sl, c + (c - sl) * rr)
+
+    total = len(results)
+    if total < 25:
+        return 0, 0.0, -999.0
+    wr = round(sum(1 for r in results if r > 0) / total * 100.0, 1)
+    net_r = round(sum(results) - total * 0.05, 1)
+    return total, wr, net_r
+
+def test_4h_smart(df: pd.DataFrame, rr: float = 3.0):
+    highs, lows, opens, closes = list(df["high"]), list(df["low"]), list(df["open"]), list(df["close"])
+    vols, vol_smas, atrs = list(df["vol"]), list(df["vol_sma"]), list(df["atr"])
+    raw_h, raw_l, smart_h, smart_l = [], [], [], []
     results = []
     in_trade = False
     side, entry, sl, tp = None, 0.0, 0.0, 0.0
 
-    for i in range(swing_len * 2 + 1, len(df)):
-        cand_idx = i - swing_len
-        cand_h = highs[cand_idx]
-        cand_l = lows[cand_idx]
-        cand_vol = vols[cand_idx]
-        cand_vsma = vol_smas[cand_idx]
+    for i in range(9, len(df)):
+        ci = i - 4
+        ch, cl, cv, cvs = highs[ci], lows[ci], vols[ci], vol_smas[ci]
+        if ch == max(highs[ci - 4 : ci + 5]):
+            if any(abs(ch - p) / p <= 0.0025 for p, pi in raw_h if ci - pi <= 90) or (cv >= cvs * 1.4):
+                smart_h.append((ch, ci))
+            raw_h.append((ch, ci))
+        if cl == min(lows[ci - 4 : ci + 5]):
+            if any(abs(cl - p) / p <= 0.0025 for p, pi in raw_l if ci - pi <= 90) or (cv >= cvs * 1.4):
+                smart_l.append((cl, ci))
+            raw_l.append((cl, ci))
 
-        # 1. Проверяем новый локальный максимум
-        if cand_h == max(highs[cand_idx - swing_len : cand_idx + swing_len + 1]):
-            is_vol_spike = (cand_vol >= cand_vsma * 1.4)
-            is_eqh = any(abs(cand_h - prev_p) / prev_p <= 0.0025 for prev_p, prev_i in raw_highs if cand_idx - prev_i <= max_age)
-            if is_eqh or is_vol_spike:
-                tag = "EQH" if is_eqh else "VOL"
-                smart_highs.append((cand_h, cand_idx, tag))
-            raw_highs.append((cand_h, cand_idx))
+        raw_h = [(p, idx) for p, idx in raw_h if i - idx <= 90]
+        raw_l = [(p, idx) for p, idx in raw_l if i - idx <= 90]
+        smart_h = [(p, idx) for p, idx in smart_h if i - idx <= 90]
+        smart_l = [(p, idx) for p, idx in smart_l if i - idx <= 90]
 
-        # 2. Проверяем новый локальный минимум
-        if cand_l == min(lows[cand_idx - swing_len : cand_idx + swing_len + 1]):
-            is_vol_spike = (cand_vol >= cand_vsma * 1.4)
-            is_eql = any(abs(cand_l - prev_p) / prev_p <= 0.0025 for prev_p, prev_i in raw_lows if cand_idx - prev_i <= max_age)
-            if is_eql or is_vol_spike:
-                tag = "EQL" if is_eql else "VOL"
-                smart_lows.append((cand_l, cand_idx, tag))
-            raw_lows.append((cand_l, cand_idx))
-
-        # Очистка устаревших уровней
-        raw_highs = [(p, idx) for p, idx in raw_highs if i - idx <= max_age]
-        raw_lows = [(p, idx) for p, idx in raw_lows if i - idx <= max_age]
-        smart_highs = [(p, idx, t) for p, idx, t in smart_highs if i - idx <= max_age]
-        smart_lows = [(p, idx, t) for p, idx, t in smart_lows if i - idx <= max_age]
-
-        h, l, o, c = highs[i], lows[i], opens[i], closes[i]
-        atr = atrs[i]
-
-        # 3. Сопровождение сделки
+        h, l, o, c, atr = highs[i], lows[i], opens[i], closes[i], atrs[i]
         if in_trade:
             if side == "LONG":
-                if l <= sl:
-                    results.append(-1.0)
-                    in_trade = False
-                elif h >= tp:
-                    results.append(rr)
-                    in_trade = False
+                if l <= sl: results.append(-1.0); in_trade = False
+                elif h >= tp: results.append(rr); in_trade = False
             else:
-                if h >= sl:
-                    results.append(-1.0)
-                    in_trade = False
-                elif l <= tp:
-                    results.append(rr)
-                    in_trade = False
+                if h >= sl: results.append(-1.0); in_trade = False
+                elif l <= tp: results.append(rr); in_trade = False
 
-        # 4. Снятие жирной верхней полки -> SHORT
         new_sh = []
-        for lvl, idx, tag in smart_highs:
+        for lvl, idx in smart_h:
             if h > lvl:
                 if not in_trade and atr > 0 and c < lvl and c < o:
                     in_trade, side, entry = True, "SHORT", c
                     sl = max(h * 1.002, entry + atr * 1.5)
                     tp = entry - (sl - entry) * rr
             else:
-                new_sh.append((lvl, idx, tag))
-        smart_highs = new_sh
+                new_sh.append((lvl, idx))
+        smart_h = new_sh
 
-        # 5. Снятие жирной нижней полки -> LONG
         new_sl = []
-        for lvl, idx, tag in smart_lows:
+        for lvl, idx in smart_l:
             if l < lvl:
                 if not in_trade and atr > 0 and c > lvl and c > o:
                     in_trade, side, entry = True, "LONG", c
                     sl = min(l * 0.998, entry - atr * 1.5)
                     tp = entry + (entry - sl) * rr
             else:
-                new_sl.append((lvl, idx, tag))
-        smart_lows = new_sl
+                new_sl.append((lvl, idx))
+        smart_l = new_sl
 
     total = len(results)
     if total < 8:
         return 0, 0.0, -999.0
-    wins = sum(1 for r in results if r > 0)
-    wr = round((wins / total) * 100.0, 1)
+    wr = round(sum(1 for r in results if r > 0) / total * 100.0, 1)
     net_r = round(sum(results) - total * 0.06, 1)
     return total, wr, net_r
 
-def run_smart_test():
-    risk_usd = DEPOSIT * (RISK_PCT / 100.0)
-    print("=== ТЕСТ «УМНОЙ ЛИКВИДНОСТИ» (EQH/EQL + ОБЪЁМНЫЕ ПОЛКИ) ЗА 365 ДНЕЙ ===", flush=True)
+def run_new_coins_audit():
+    print("=== ОТБОР 9 НОВЫХ МОНЕТ ЗА 365 ДНЕЙ (ЕВРОПА, АМЕРИКА И 4H ЛИКВИДНОСТЬ) ===", flush=True)
+    for sym in NEW_SYMBOLS:
+        df15 = download_year(sym, "15m")
+        df4 = download_year(sym, "4h")
+        if df15.empty or df4.empty:
+            print(f"{sym}: недостаточно истории, пропускаем.", flush=True)
+            continue
 
-    for tf, max_age in (("4h", 90), ("1h", 240)):
-        print(f"\n==================== ТАЙМФРЕЙМ: {tf.upper()} ====================", flush=True)
-        data_map = {}
-        for sym in SYMBOLS:
-            df = download_year_tf(sym, tf)
-            if not df.empty:
-                data_map[sym] = df
+        best_eu, best_us = None, None
+        for min_r, max_r in ((0.4, 2.5), (0.6, 3.5), (0.8, 4.5)):
+            for rr in (1.5, 2.0, 2.5, 3.0):
+                for tr in (True, False):
+                    for vl in (True, False):
+                        c_eu, w_eu, r_eu = test_session_sweep(df15, 0, 7, 7, 11, min_r, max_r, rr, tr, vl)
+                        if c_eu >= 25 and (best_eu is None or r_eu > best_eu[0]):
+                            best_eu = (r_eu, w_eu, c_eu, f"({min_r}, {max_r}, {rr}, {tr}, {vl})")
 
-        for rr in (2.0, 2.5, 3.0):
-            total_r = 0.0
-            total_tr = 0
-            plus_coins = []
-            for sym, df in data_map.items():
-                cnt, wr, net_r = backtest_smart_liquidity(df, rr=rr, swing_len=4, max_age=max_age)
-                if cnt >= 8:
-                    total_r += net_r
-                    total_tr += cnt
-                    if net_r > 0:
-                        plus_coins.append((net_r, sym, cnt, wr))
-            plus_coins.sort(reverse=True)
-            top_str = ", ".join(f"{s} ({r:+}R, WR {w}%, {c} сд.)" for r, s, c, w in plus_coins[:6])
-            print(f"\nСнятие жирной ликвидности ({tf.upper()}) | Тейк 1:{rr}", flush=True)
-            print(f"Портфель: {total_tr} сд. | Итог: {round(total_r, 1):+}R ({round(total_r * risk_usd, 0):+}$)", flush=True)
-            print(f"Лидеры: {top_str or 'нет'}", flush=True)
+                        c_us, w_us, r_us = test_session_sweep(df15, 7, 13, 13, 17, min_r, max_r, rr, tr, vl)
+                        if c_us >= 25 and (best_us is None or r_us > best_us[0]):
+                            best_us = (r_us, w_us, c_us, f"({min_r}, {max_r}, {rr}, {tr}, {vl})")
+
+        c_4h, w_4h, r_4h = test_4h_smart(df4, rr=3.0)
+
+        eu_s = f"{best_eu[0]:+}R (WR {best_eu[1]}%, {best_eu[2]} сд.) cfg={best_eu[3]}" if best_eu else "нет"
+        us_s = f"{best_us[0]:+}R (WR {best_us[1]}%, {best_us[2]} сд.) cfg={best_us[3]}" if best_us else "нет"
+        h4_s = f"{r_4h:+}R (WR {w_4h}%, {c_4h} сд.)" if c_4h >= 8 else "нет"
+
+        print(f"\n🪙 {sym}:", flush=True)
+        print(f"   • Европа (12-16):  {eu_s}", flush=True)
+        print(f"   • Америка (18-22): {us_s}", flush=True)
+        print(f"   • Ликвидность 4H:  {h4_s}", flush=True)
 
 if __name__ == "__main__":
-    run_smart_test()
+    run_new_coins_audit()
