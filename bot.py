@@ -139,7 +139,8 @@ def sim_day_sl_vol(day_df: pd.DataFrame, cfg: tuple, base_s: int, base_e: int, t
                 trade = ("SHORT", c, sl, c - risk * rr)
                 entry_ts = ts
                 entry_vol_ratio = v_ratio
-        elif swept_low and c > b_low and c > o and up_ok and vol_ok:
+        elif swept_l and c > b_low and c > o and up_ok and vol_ok:
+
             sl = b_low * 0.998
             risk = c - sl
             sl_pct = (risk / c) * 100.0
