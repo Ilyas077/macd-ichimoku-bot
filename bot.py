@@ -1,4 +1,5 @@
 import time
+import random
 import base64
 import requests
 import pandas as pd
@@ -84,7 +85,7 @@ def download_year_15m(symbol: str) -> pd.DataFrame:
     df["ema200"] = df["close"].ewm(span=200, adjust=False).mean()
     df["vol_sma"] = df["vol"].rolling(20).mean()
     return df.dropna().reset_index(drop=True)
-def sim_day_dir(day_df: pd.DataFrame, cfg: tuple, base_s: int, base_e: int, tr_s: int, tr_e: int, allowed_side: str):
+def sim_algo_day(day_df: pd.DataFrame, cfg: tuple, base_s: int, base_e: int, tr_s: int, tr_e: int):
     min_r, max_r, rr, use_ema, use_vol = cfg
     base_box = day_df[(day_df["hour"] >= base_s) & (day_df["hour"] < base_e)]
     tr_box = day_df[(day_df["hour"] >= tr_s) & (day_df["hour"] < tr_e + 6)]
@@ -108,15 +109,11 @@ def sim_day_dir(day_df: pd.DataFrame, cfg: tuple, base_s: int, base_e: int, tr_s
         if trade is not None:
             side, entry, sl, tp = trade
             if side == "LONG":
-                if l <= sl:
-                    return (entry_ts, -1.0)
-                elif h >= tp:
-                    return (entry_ts, rr)
+                if l <= sl: return (entry_ts, -1.0)
+                elif h >= tp: return (entry_ts, rr)
             else:
-                if h >= sl:
-                    return (entry_ts, -1.0)
-                elif l <= tp:
-                    return (entry_ts, rr)
+                if h >= sl: return (entry_ts, -1.0)
+                elif l <= tp: return (entry_ts, rr)
             continue
 
         if hr >= tr_e:
@@ -131,26 +128,52 @@ def sim_day_dir(day_df: pd.DataFrame, cfg: tuple, base_s: int, base_e: int, tr_s
         if h > b_high: swept_h = True
         if l < b_low: swept_l = True
 
-        if allowed_side in ("BOTH", "SHORT") and swept_h and c < b_high and c < o and dn_ok and vol_ok:
+        if swept_h and c < b_high and c < o and dn_ok and vol_ok:
             sl = b_high * 1.002
             risk = sl - c
             sl_pct = (risk / c) * 100.0
             if risk > 0 and (MIN_SL_PCT <= sl_pct <= MAX_SL_PCT):
                 trade = ("SHORT", c, sl, c - risk * rr)
                 entry_ts = ts
-        elif allowed_side in ("BOTH", "LONG") and swept_l and c > b_low and c > o and up_ok and vol_ok:
+        elif swept_l and c > b_low and c > o and up_ok and vol_ok:
             sl = b_low * 0.998
             risk = c - sl
             sl_pct = (risk / c) * 100.0
             if risk > 0 and (MIN_SL_PCT <= sl_pct <= MAX_SL_PCT):
                 trade = ("LONG", c, sl, c + risk * rr)
                 entry_ts = ts
-
     return None
 
-def run_alternating_test():
+def sim_random_day(day_df: pd.DataFrame, tr_s: int, tr_e: int, rr: float):
+    """Случайный вход вслепую в разнобой внутри торгового окна со стопом 0.9%."""
+    tr_box = day_df[(day_df["hour"] >= tr_s) & (day_df["hour"] < tr_e + 6)]
+    in_window = tr_box[(tr_box["hour"] >= tr_s) & (tr_box["hour"] < tr_e)]
+    if len(in_window) < 4:
+        return None
+
+    # Выбираем случайную свечу и случайное направление (LONG или SHORT)
+    pick_idx = random.choice(list(in_window.index))
+    side = random.choice(("LONG", "SHORT"))
+    entry = float(day_df.loc[pick_idx, "close"])
+    risk = entry * 0.009  # Средний стоп 0.9%
+    sl = entry - risk if side == "LONG" else entry + risk
+    tp = entry + risk * rr if side == "LONG" else entry - risk * rr
+
+    after = tr_box[tr_box.index > pick_idx]
+    for _, row in after.iterrows():
+        h, l = float(row["high"]), float(row["low"])
+        if side == "LONG":
+            if l <= sl: return -1.0
+            elif h >= tp: return rr
+        else:
+            if h >= sl: return -1.0
+            elif l <= tp: return rr
+    return None
+
+def run_monkey_test():
+    random.seed(42)
     risk_usd = DEPOSIT * (RISK_PCT / 100.0)
-    print(f"=== ТЕСТ ЧЕРЕДОВАНИЯ ДНЕЙ (ШАХМАТНЫЙ ПОРЯДОК) ЗА 365 ДНЕЙ | HASH HEDGE ($10 000, РИСК ${risk_usd}) ===", flush=True)
+    print(f"=== АЛГОРИТМ SESSION SWEEP ПРОТИВ СЛУЧАЙНЫХ ВХОДОВ В РАЗНОБОЙ (365 ДНЕЙ) ===", flush=True)
 
     coin_days = {}
     all_dates = set()
@@ -162,63 +185,58 @@ def run_alternating_test():
             all_dates.update(by_d.keys())
 
     sorted_dates = sorted(list(all_dates))
-    scenarios = (
-        ("BOTH", "1. Базовый лидер (бот сам смотрит по рынку: Long и Short)"),
-        ("ALT_A", "2. Чередование Дней А (День 1: Утро Long/Вечер Short -> День 2: Утро Short/Вечер Long)"),
-        ("ALT_B", "3. Чередование Дней Б (День 1: Утро Short/Вечер Long -> День 2: Утро Long/Вечер Short)"),
-    )
 
-    for mode, title in scenarios:
-        equity, peak, max_dd, worst_day = 0.0, 0.0, 0.0, 0.0
-        trades, wins = 0, 0
-        work_day_idx = 0
+    # 1. Наш алгоритм
+    eq_a, pk_a, dd_a, wd_a, tr_a, w_a = 0.0, 0.0, 0.0, 0.0, 0, 0
+    # 2. Полный рандом в разнобой (без привязки к алгоритму)
+    eq_r, pk_r, dd_r, wd_r, tr_r, w_r = 0.0, 0.0, 0.0, 0.0, 0, 0
 
-        for d in sorted_dates:
-            if d.weekday() >= 5 or (d.month, d.day) in HOLIDAYS:
-                continue
+    for d in sorted_dates:
+        if d.weekday() >= 5 or (d.month, d.day) in HOLIDAYS:
+            continue
 
-            if mode == "BOTH":
-                eu_side, us_side = "BOTH", "BOTH"
-            elif mode == "ALT_A":
-                eu_side = "LONG" if (work_day_idx % 2 == 0) else "SHORT"
-                us_side = "SHORT" if (work_day_idx % 2 == 0) else "LONG"
-            else:
-                eu_side = "SHORT" if (work_day_idx % 2 == 0) else "LONG"
-                us_side = "LONG" if (work_day_idx % 2 == 0) else "SHORT"
+        # Алгоритм
+        dp_a = 0.0
+        for cfg_map, bs, be, ts_h, te_h in ((EU_CONFIG, 0, 7, 7, 11), (US_CONFIG, 7, 13, 13, 17)):
+            sigs = []
+            for sym, cfg in cfg_map.items():
+                day_df = coin_days.get(sym, {}).get(d)
+                if day_df is not None:
+                    res = sim_algo_day(day_df, cfg, bs, be, ts_h, te_h)
+                    if res is not None: sigs.append(res)
+            sigs.sort(key=lambda x: x[0])
+            for _, r_res in sigs[:MAX_SIGNALS_PER_SESSION]:
+                dp_a += (r_res - 0.05) * risk_usd
+                tr_a += 1
+                if r_res > 0: w_a += 1
+        eq_a += dp_a
+        pk_a = max(pk_a, eq_a)
+        dd_a = max(dd_a, pk_a - eq_a)
+        wd_a = min(wd_a, dp_a)
 
-            work_day_idx += 1
-            day_pnl = 0.0
+        # Случайные входы в разнобой (по 3 случайные монеты в Европу и 3 в Америку)
+        dp_r = 0.0
+        for cfg_map, ts_h, te_h in ((EU_CONFIG, 7, 11), (US_CONFIG, 13, 17)):
+            rand_syms = random.sample(list(cfg_map.keys()), MAX_SIGNALS_PER_SESSION)
+            for sym in rand_syms:
+                day_df = coin_days.get(sym, {}).get(d)
+                if day_df is not None:
+                    rr_val = cfg_map[sym][2]
+                    res = sim_random_day(day_df, ts_h, te_h, rr_val)
+                    if res is not None:
+                        dp_r += (res - 0.05) * risk_usd
+                        tr_r += 1
+                        if res > 0: w_r += 1
+        eq_r += dp_r
+        pk_r = max(pk_r, eq_r)
+        dd_r = max(dd_r, pk_r - eq_r)
+        wd_r = min(wd_r, dp_r)
 
-            for cfg_map, bs, be, ts_h, te_h, side_rule in (
-                (EU_CONFIG, 0, 7, 7, 11, eu_side),
-                (US_CONFIG, 7, 13, 13, 17, us_side)
-            ):
-                sigs = []
-                for sym, cfg in cfg_map.items():
-                    day_df = coin_days.get(sym, {}).get(d)
-                    if day_df is not None:
-                        res = sim_day_dir(day_df, cfg, bs, be, ts_h, te_h, side_rule)
-                        if res is not None:
-                            sigs.append(res)
-                sigs.sort(key=lambda x: x[0])
+    print(f"\n1. НАШ АЛГОРИТМ (Session Sweep + фильтр стопа 0.45-1.60%):", flush=True)
+    print(f"   Сделок: {tr_a} | WR: {round(w_a/tr_a*100, 1)}% | Итог: {round(eq_a, 1):+}$ | Худший день: ${round(wd_a, 1)} | Макс. просадка: -${round(dd_a, 1)}", flush=True)
 
-                for _, r_res in sigs[:MAX_SIGNALS_PER_SESSION]:
-                    day_pnl += (r_res - 0.05) * risk_usd
-                    trades += 1
-                    if r_res > 0:
-                        wins += 1
-
-            equity += day_pnl
-            if equity > peak:
-                peak = equity
-            if peak - equity > max_dd:
-                max_dd = peak - equity
-            if day_pnl < worst_day:
-                worst_day = day_pnl
-
-        wr = round((wins / trades) * 100.0, 1) if trades > 0 else 0.0
-        print(f"\n{title}", flush=True)
-        print(f"   Сделок: {trades} | WR: {wr}% | Прибыль: +${round(equity, 1)} | Худший день: ${round(worst_day, 1)} | Макс. просадка: -${round(max_dd, 1)}", flush=True)
+    print(f"\n2. СЛУЧАЙНЫЕ ВХОДЫ В РАЗНОБОЙ (без привязки к алгоритму):", flush=True)
+    print(f"   Сделок: {tr_r} | WR: {round(w_r/tr_r*100, 1)}% | Итог: {round(eq_r, 1):+}$ | Худший день: ${round(wd_r, 1)} | Макс. просадка: -${round(dd_r, 1)}", flush=True)
 
 if __name__ == "__main__":
-    run_alternating_test()
+    run_monkey_test()
