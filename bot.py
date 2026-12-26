@@ -83,7 +83,7 @@ def download_year_15m(symbol: str) -> pd.DataFrame:
     df["ema200"] = df["close"].ewm(span=200, adjust=False).mean()
     df["vol_sma"] = df["vol"].rolling(20).mean()
     return df.dropna().reset_index(drop=True)
-def sim_day_sl_filter(day_df: pd.DataFrame, cfg: tuple, base_s: int, base_e: int, tr_s: int, tr_e: int, min_sl: float, max_sl: float):
+def sim_day_sl_vol(day_df: pd.DataFrame, cfg: tuple, base_s: int, base_e: int, tr_s: int, tr_e: int, min_sl: float, max_sl: float):
     min_r, max_r, rr, use_ema, use_vol = cfg
     base_box = day_df[(day_df["hour"] >= base_s) & (day_df["hour"] < base_e)]
     tr_box = day_df[(day_df["hour"] >= tr_s) & (day_df["hour"] < tr_e + 6)]
@@ -98,6 +98,7 @@ def sim_day_sl_filter(day_df: pd.DataFrame, cfg: tuple, base_s: int, base_e: int
     trade = None
     swept_h, swept_l = False, False
     entry_ts = 0
+    entry_vol_ratio = 0.0
 
     for _, row in tr_box.iterrows():
         h, l, c, o = float(row["high"]), float(row["low"]), float(row["close"]), float(row["open"])
@@ -108,20 +109,22 @@ def sim_day_sl_filter(day_df: pd.DataFrame, cfg: tuple, base_s: int, base_e: int
             side, entry, sl, tp = trade
             if side == "LONG":
                 if l <= sl:
-                    return (entry_ts, -1.0)
+                    return (entry_ts, entry_vol_ratio, -1.0)
                 elif h >= tp:
-                    return (entry_ts, rr)
+                    return (entry_ts, entry_vol_ratio, rr)
             else:
                 if h >= sl:
-                    return (entry_ts, -1.0)
+                    return (entry_ts, entry_vol_ratio, -1.0)
                 elif l <= tp:
-                    return (entry_ts, rr)
+                    return (entry_ts, entry_vol_ratio, rr)
             continue
 
         if hr >= tr_e:
             break
 
-        vol_ok = (float(row["vol"]) >= float(row["vol_sma"]) * 1.1) if use_vol else True
+        v_sma = float(row["vol_sma"])
+        v_ratio = (float(row["vol"]) / v_sma) if v_sma > 0 else 1.0
+        vol_ok = (v_ratio >= 1.1) if use_vol else True
         up_ok = (c > float(row["ema200"])) if use_ema else True
         dn_ok = (c < float(row["ema200"])) if use_ema else True
 
@@ -135,19 +138,21 @@ def sim_day_sl_filter(day_df: pd.DataFrame, cfg: tuple, base_s: int, base_e: int
             if risk > 0 and (min_sl <= sl_pct <= max_sl):
                 trade = ("SHORT", c, sl, c - risk * rr)
                 entry_ts = ts
-        elif swept_l and c > b_low and c > o and up_ok and vol_ok:
+                entry_vol_ratio = v_ratio
+        elif swept_low and c > b_low and c > o and up_ok and vol_ok:
             sl = b_low * 0.998
             risk = c - sl
             sl_pct = (risk / c) * 100.0
             if risk > 0 and (min_sl <= sl_pct <= max_sl):
                 trade = ("LONG", c, sl, c + risk * rr)
                 entry_ts = ts
+                entry_vol_ratio = v_ratio
 
     return None
 
 def run_sl_comparison():
     risk_usd = DEPOSIT * (RISK_PCT / 100.0)
-    print(f"=== СРАВНЕНИЕ ШИРИНЫ СТОПА ЗА 365 ДНЕЙ | HASH HEDGE ($10 000, РИСК ${risk_usd}) ===", flush=True)
+    print(f"=== СРАВНЕНИЕ ОТБОРА ДЛЯ ЛИДЕРА (СТОП 0.45% - 1.60%) | HASH HEDGE ($10 000, РИСК ${risk_usd}) ===", flush=True)
 
     coin_days = {}
     all_dates = set()
@@ -159,14 +164,8 @@ def run_sl_comparison():
             all_dates.update(by_d.keys())
 
     sorted_dates = sorted(list(all_dates))
-    sl_variants = (
-        (0.00, 99.0, "1. Без фильтра стопа (все сделки)"),
-        (0.25, 1.50, "2. Коридор стопа 0.25% - 1.50%"),
-        (0.45, 1.60, "3. Коридор стопа 0.45% - 1.60% (защита от шума)"),
-        (0.50, 2.00, "4. Коридор стопа 0.50% - 2.00% (широкий)"),
-    )
 
-    for min_sl, max_sl, title in sl_variants:
+    for sort_mode, title in (("TIME", "1. По времени входа (первые 3 сигнала в сессии)"), ("VOLUME", "2. По живому объёму (приоритет максимальному Volume Ratio)")):
         equity, peak, max_dd, worst_day = 0.0, 0.0, 0.0, 0.0
         trades, wins = 0, 0
 
@@ -180,11 +179,15 @@ def run_sl_comparison():
                 for sym, cfg in cfg_map.items():
                     day_df = coin_days.get(sym, {}).get(d)
                     if day_df is not None:
-                        res = sim_day_sl_filter(day_df, cfg, bs, be, ts_h, te_h, min_sl, max_sl)
+                        res = sim_day_sl_vol(day_df, cfg, bs, be, ts_h, te_h, 0.45, 1.60)
                         if res is not None:
                             sigs.append(res)
-                sigs.sort(key=lambda x: x[0])
-                for _, r_res in sigs[:MAX_SIGNALS_PER_SESSION]:
+                if sort_mode == "TIME":
+                    sigs.sort(key=lambda x: x[0])
+                else:
+                    sigs.sort(key=lambda x: (x[0], -x[1]))
+
+                for _, _, r_res in sigs[:MAX_SIGNALS_PER_SESSION]:
                     day_pnl += (r_res - 0.05) * risk_usd
                     trades += 1
                     if r_res > 0:
