@@ -162,31 +162,39 @@ def backtest_ema13_pullback(df: pd.DataFrame):
 
 def run_test():
     risk_usd = DEPOSIT * (RISK_PCT / 100.0)
-    print(f"=== ТЕСТ: ОТКАТ К EMA 13 + EMA 100 + СТОП 2 ATR | ТЕЙК 1:{RR_RATIO} | РИСК ${risk_usd} ===", flush=True)
+    print(f"=== СРАВНЕНИЕ ТЕЙКОВ 1:3, 1:4 И 1:5 | ОТКАТ К EMA 13 + EMA 100 + СТОП 2 ATR ===", flush=True)
 
-    total_tr = 0
-    total_r = 0.0
-    stats = []
-
+    data_map = {}
     for sym in SYMBOLS:
         df = download_year_1h(sym)
-        if df.empty:
-            continue
-        cnt, wr, net_r = backtest_ema13_pullback(df)
-        total_tr += cnt
-        total_r += net_r
-        pm = round(cnt / 12.0, 1)
-        usd_val = round(net_r * risk_usd, 1)
-        stats.append((net_r, sym, cnt, pm, wr, usd_val))
+        if not df.empty:
+            data_map[sym] = df
 
-    stats.sort(key=lambda x: x[0], reverse=True)
-    for net_r, sym, cnt, pm, wr, usd_val in stats:
-        mark = "+" if net_r > 0 else ""
-        print(f"{sym:9s} | За год: {cnt:3d} ({pm:4.1f}/мес) | WR: {wr:4.1f}% | Итог: {mark}{net_r:5.1f}R ({mark}{usd_val}$)", flush=True)
+    global RR_RATIO
+    for rr_val in (3.0, 4.0, 5.0):
+        RR_RATIO = rr_val
+        print(f"\n--- ВАРИАНТ С ТЕЙКОМ 1:{rr_val} ---", flush=True)
+        total_tr = 0
+        total_r = 0.0
+        stats = []
 
-    total_pm = round(total_tr / 12.0, 1)
-    total_usd = round(total_r * risk_usd, 1)
-    print(f"\nИТОГО ПО ПОРТФЕЛЮ (14 монет): {total_tr} сд./год (~{total_pm}/мес) | {round(total_r, 1):+}R ({total_usd:+}$)", flush=True)
+        for sym, df in data_map.items():
+            cnt, wr, net_r = backtest_ema13_pullback(df)
+            total_tr += cnt
+            total_r += net_r
+            pm = round(cnt / 12.0, 1)
+            usd_val = round(net_r * risk_usd, 1)
+            stats.append((net_r, sym, cnt, pm, wr, usd_val))
+
+        stats.sort(key=lambda x: x[0], reverse=True)
+        for net_r, sym, cnt, pm, wr, usd_val in stats:
+            mark = "+" if net_r > 0 else ""
+            print(f"{sym:9s} | За год: {cnt:3d} ({pm:4.1f}/мес) | WR: {wr:4.1f}% | Итог: {mark}{net_r:5.1f}R ({mark}{usd_val}$)", flush=True)
+
+        total_pm = round(total_tr / 12.0, 1)
+        total_usd = round(total_r * risk_usd, 1)
+        print(f"ИТОГО ПО ПОРТФЕЛЮ (14 монет): {total_tr} сд./год (~{total_pm}/мес) | {round(total_r, 1):+}R ({total_usd:+}$)", flush=True)
 
 if __name__ == "__main__":
     run_test()
+
