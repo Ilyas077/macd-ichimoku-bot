@@ -13,8 +13,8 @@ SYMBOLS = (
 DEPOSIT = 10000.0
 RISK_PCT = 0.25             # $25 риск на сделку
 EMA_PERIOD = 13             # Синяя линия EMA 13
-CONFIRM_BARS = 3            # 3 часовые свечи подряд по одну сторону от EMA 13
 MIN_ADX = 20.0              # Защита от боковика
+RR_RATIO = 3.0              # Тейк-профит строго 1 к 3
 
 BINANCE_URL = base64.b64decode("aHR0cHM6Ly9kYXRhLWFwaS5iaW5hbmNlLnZpc2lvbi9hcGkvdjMva2xpbmVz").decode()
 
@@ -58,21 +58,21 @@ def download_year_1h(symbol: str) -> pd.DataFrame:
 
     h, l, c = df["high"], df["low"], df["close"]
     tr = pd.concat((h - l, (h - c.shift()).abs(), (l - c.shift()).abs()), axis=1).max(axis=1)
-    df["atr"] = tr.ewm(alpha=1/14, adjust=False).mean()
+    atr = tr.ewm(alpha=1/14, adjust=False).mean()
 
     up, dn = h.diff(), -l.diff()
-    pdi = 100 * pd.Series(np.where((up > dn) & (up > 0), up, 0.0)).ewm(alpha=1/14, adjust=False).mean() / df["atr"].replace(0, 1e-9)
-    mdi = 100 * pd.Series(np.where((dn > up) & (dn > 0), dn, 0.0)).ewm(alpha=1/14, adjust=False).mean() / df["atr"].replace(0, 1e-9)
+    pdi = 100 * pd.Series(np.where((up > dn) & (up > 0), up, 0.0)).ewm(alpha=1/14, adjust=False).mean() / atr.replace(0, 1e-9)
+    mdi = 100 * pd.Series(np.where((dn > up) & (dn > 0), dn, 0.0)).ewm(alpha=1/14, adjust=False).mean() / atr.replace(0, 1e-9)
     df["adx"] = (100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, 1e-9)).ewm(alpha=1/14, adjust=False).mean()
 
     return df.dropna().reset_index(drop=True)
-def backtest_trend_radar(df: pd.DataFrame, rr: float):
+def backtest_ema13_tight_sl(df: pd.DataFrame):
     closes = list(df["close"])
+    opens = list(df["open"])
     highs = list(df["high"])
     lows = list(df["low"])
     emas = list(df["ema13"])
     adxs = list(df["adx"])
-    atrs = list(df["atr"])
 
     results = []
     in_trade = False
@@ -89,84 +89,87 @@ def backtest_trend_radar(df: pd.DataFrame, rr: float):
                     results.append(-1.0)
                     in_trade = False
                 elif h >= tp:
-                    results.append(rr)
+                    results.append(RR_RATIO)
                     in_trade = False
             else:
                 if h >= sl:
                     results.append(-1.0)
                     in_trade = False
                 elif l <= tp:
-                    results.append(rr)
+                    results.append(RR_RATIO)
                     in_trade = False
             continue
 
         if adxs[i] < MIN_ADX:
             continue
 
-        bull_run = (closes[i] > emas[i]) and (closes[i-1] > emas[i-1]) and (closes[i-2] > emas[i-2]) and (closes[i-3] <= emas[i-3])
+        bull_run = (
+            (closes[i] > emas[i]) and (closes[i-1] > emas[i-1]) and (closes[i-2] > emas[i-2])
+            and (closes[i] > opens[i]) and (closes[i-1] > opens[i-1])
+            and (closes[i-3] <= emas[i-3])
+        )
         bull_slope = (emas[i] > emas[i-1] > emas[i-2])
 
-        bear_run = (closes[i] < emas[i]) and (closes[i-1] < emas[i-1]) and (closes[i-2] < emas[i-2]) and (closes[i-3] >= emas[i-3])
+        bear_run = (
+            (closes[i] < emas[i]) and (closes[i-1] < emas[i-1]) and (closes[i-2] < emas[i-2])
+            and (closes[i] < opens[i]) and (closes[i-1] < opens[i-1])
+            and (closes[i-3] >= emas[i-3])
+        )
         bear_slope = (emas[i] < emas[i-1] < emas[i-2])
 
-        atr = atrs[i]
-        if atr <= 0:
-            continue
-
         if bull_run and bull_slope and (i - last_bull_i >= 8):
-            last_bull_i = i
-            in_trade, side, entry = True, "LONG", c
-            risk = max(entry - emas[i] * 0.997, atr * 1.5)
-            sl = entry - risk
-            tp = entry + risk * rr
+            sl_cand = emas[i] * 0.9985
+            risk = c - sl_cand
+            sl_pct = (risk / c) * 100.0
+            if 0.35 <= sl_pct <= 2.0:
+                last_bull_i = i
+                in_trade, side, entry, sl = True, "LONG", c, sl_cand
+                tp = entry + risk * RR_RATIO
 
         elif bear_run and bear_slope and (i - last_bear_i >= 8):
-            last_bear_i = i
-            in_trade, side, entry = True, "SHORT", c
-            risk = max(emas[i] * 1.003 - entry, atr * 1.5)
-            sl = entry + risk
-            tp = entry - risk * rr
+            sl_cand = emas[i] * 1.0015
+            risk = sl_cand - c
+            sl_pct = (risk / c) * 100.0
+            if 0.35 <= sl_pct <= 2.0:
+                last_bear_i = i
+                in_trade, side, entry, sl = True, "SHORT", c, sl_cand
+                tp = entry - risk * RR_RATIO
 
     total = len(results)
     if total == 0:
         return 0, 0.0, 0.0
     wins = sum(1 for r in results if r > 0)
     wr = round((wins / total) * 100.0, 1)
-    net_r = round(sum(results) - total * 0.05, 1)
+    net_r = round(sum(results) - total * 0.06, 1)
     return total, wr, net_r
 
-def run_radar_test():
+def run_test():
     risk_usd = DEPOSIT * (RISK_PCT / 100.0)
-    print(f"=== ТЕСТ «ТРЕНД-РАДАР EMA 13 (1H)» ЗА 365 ДНЕЙ | РИСК ${risk_usd} (0.25%) ===", flush=True)
+    print(f"=== ТЕСТ: 3 СВЕЧИ 1H + СТОП ЗА EMA 13 + ТЕЙК 1:3 | РИСК ${risk_usd} ===", flush=True)
 
-    data_map = {}
+    total_tr = 0
+    total_r = 0.0
+    stats = []
+
     for sym in SYMBOLS:
         df = download_year_1h(sym)
-        if not df.empty:
-            data_map[sym] = df
+        if df.empty:
+            continue
+        cnt, wr, net_r = backtest_ema13_tight_sl(df)
+        total_tr += cnt
+        total_r += net_r
+        pm = round(cnt / 12.0, 1)
+        usd_val = round(net_r * risk_usd, 1)
+        stats.append((net_r, sym, cnt, pm, wr, usd_val))
 
-    for rr in (2.0, 3.0):
-        print(f"\n--- ВАРИАНТ С ТЕЙКОМ 1:{rr} ---", flush=True)
-        total_tr = 0
-        total_r = 0.0
-        stats = []
+    stats.sort(key=lambda x: x[0], reverse=True)
+    for net_r, sym, cnt, pm, wr, usd_val in stats:
+        mark = "+" if net_r > 0 else ""
+        print(f"{sym:9s} | За год: {cnt:3d} ({pm:4.1f}/мес) | WR: {wr:4.1f}% | Итог: {mark}{net_r:5.1f}R ({mark}{usd_val}$)", flush=True)
 
-        for sym, df in data_map.items():
-            cnt, wr, net_r = backtest_trend_radar(df, rr=rr)
-            total_tr += cnt
-            total_r += net_r
-            per_month = round(cnt / 12.0, 1)
-            usd_val = round(net_r * risk_usd, 1)
-            stats.append((net_r, sym, cnt, per_month, wr, usd_val))
-
-        stats.sort(key=lambda x: x[0], reverse=True)
-        for net_r, sym, cnt, pm, wr, usd_val in stats:
-            mark = "+" if net_r > 0 else ""
-            print(f"{sym:9s} | За год: {cnt:3d} ({pm:4.1f}/мес) | WR: {wr:4.1f}% | Итог: {mark}{net_r:5.1f}R ({mark}{usd_val}$)", flush=True)
-
-        total_pm = round(total_tr / 12.0, 1)
-        total_usd = round(total_r * risk_usd, 1)
-        print(f"ИТОГО ПО ПОРТФЕЛЮ (14 монет): {total_tr} сд./год (~{total_pm} в месяц) | {round(total_r, 1):+}R ({total_usd:+}$)", flush=True)
+    total_pm = round(total_tr / 12.0, 1)
+    total_usd = round(total_r * risk_usd, 1)
+    print(f"\nИТОГО ПО ПОРТФЕЛЮ (14 монет): {total_tr} сд./год (~{total_pm}/мес) | {round(total_r, 1):+}R ({total_usd:+}$)", flush=True)
 
 if __name__ == "__main__":
-    run_radar_test()
+    run_test()
