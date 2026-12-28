@@ -12,6 +12,7 @@ SYMBOLS = (
 
 DEPOSIT = 10000.0
 RISK_PCT = 0.25             # $25 риск на сделку
+RR_RATIO = 2.0              # Тейк-профит 1 к 2
 EMA_FAST = 13               # Синяя линия EMA 13
 EMA_TREND = 100             # Старший тренд EMA 100
 MIN_ADX = 20.0              # Защита от боковика
@@ -67,7 +68,7 @@ def download_year_1h(symbol: str) -> pd.DataFrame:
     df["adx"] = (100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, 1e-9)).ewm(alpha=1/14, adjust=False).mean()
 
     return df.dropna().reset_index(drop=True)
-def backtest_ema13_pullback(df: pd.DataFrame, rr: float):
+def backtest_ema13_pullback(df: pd.DataFrame):
     closes = list(df["close"])
     opens = list(df["open"])
     highs = list(df["high"])
@@ -80,8 +81,6 @@ def backtest_ema13_pullback(df: pd.DataFrame, rr: float):
     results = []
     in_trade = False
     side, entry, sl, tp = None, 0.0, 0.0, 0.0
-
-    # Ожидание отката после импульса: (side, expire_idx)
     pending_side = None
     pending_expire = -1
 
@@ -90,48 +89,43 @@ def backtest_ema13_pullback(df: pd.DataFrame, rr: float):
         ema = emas[i]
         atr = atrs[i]
 
-        # 1. Сопровождение открытой позиции
         if in_trade:
             if side == "LONG":
                 if l <= sl:
                     results.append(-1.0)
                     in_trade = False
                 elif h >= tp:
-                    results.append(rr)
+                    results.append(RR_RATIO)
                     in_trade = False
             else:
                 if h >= sl:
                     results.append(-1.0)
                     in_trade = False
                 elif l <= tp:
-                    results.append(rr)
+                    results.append(RR_RATIO)
                     in_trade = False
             continue
 
-        # 2. Проверяем, не наступил ли откат к EMA 13 по активному ожиданию
         if pending_side is not None:
             if i > pending_expire:
                 pending_side = None
             elif pending_side == "LONG":
-                # Цена коснулась зоны EMA 13 сверху и закрылась зелёной свечой выше EMA 13
                 if l <= ema * 1.002 and c > ema and c > o and atr > 0:
                     in_trade, side, entry = True, "LONG", c
                     risk = atr * 2.0
                     sl = entry - risk
-                    tp = entry + risk * rr
+                    tp = entry + risk * RR_RATIO
                     pending_side = None
                     continue
             elif pending_side == "SHORT":
-                # Цена коснулась зоны EMA 13 снизу и закрылась красной свечой ниже EMA 13
                 if h >= ema * 0.998 and c < ema and c < o and atr > 0:
                     in_trade, side, entry = True, "SHORT", c
                     risk = atr * 2.0
                     sl = entry + risk
-                    tp = entry - risk * rr
+                    tp = entry - risk * RR_RATIO
                     pending_side = None
                     continue
 
-        # 3. Ищем новый 3-свечной импульс по тренду EMA 100
         if adxs[i] < MIN_ADX:
             continue
 
@@ -153,7 +147,7 @@ def backtest_ema13_pullback(df: pd.DataFrame, rr: float):
 
         if bull_run:
             pending_side = "LONG"
-            pending_expire = i + 5  # Ждём откат к EMA 13 в течение 5 часов
+            pending_expire = i + 5
         elif bear_run:
             pending_side = "SHORT"
             pending_expire = i + 5
@@ -166,38 +160,33 @@ def backtest_ema13_pullback(df: pd.DataFrame, rr: float):
     net_r = round(sum(results) - total * 0.05, 1)
     return total, wr, net_r
 
-def run_pullback_test():
+def run_test():
     risk_usd = DEPOSIT * (RISK_PCT / 100.0)
-    print(f"=== ТЕСТ: ОТКАТ К EMA 13 ПОСЛЕ 3 СВЕЧЕЙ + EMA 100 + СТОП 2 ATR | РИСК ${risk_usd} ===", flush=True)
+    print(f"=== ТЕСТ: ОТКАТ К EMA 13 + EMA 100 + СТОП 2 ATR | ТЕЙК 1:{RR_RATIO} | РИСК ${risk_usd} ===", flush=True)
 
-    data_map = {}
+    total_tr = 0
+    total_r = 0.0
+    stats = []
+
     for sym in SYMBOLS:
         df = download_year_1h(sym)
-        if not df.empty:
-            data_map[sym] = df
+        if df.empty:
+            continue
+        cnt, wr, net_r = backtest_ema13_pullback(df)
+        total_tr += cnt
+        total_r += net_r
+        pm = round(cnt / 12.0, 1)
+        usd_val = round(net_r * risk_usd, 1)
+        stats.append((net_r, sym, cnt, pm, wr, usd_val))
 
-    for rr in (2.5, 3.0):
-        print(f"\n--- ВАРИАНТ С ТЕЙКОМ 1:{rr} ---", flush=True)
-        total_tr = 0
-        total_r = 0.0
-        stats = []
+    stats.sort(key=lambda x: x[0], reverse=True)
+    for net_r, sym, cnt, pm, wr, usd_val in stats:
+        mark = "+" if net_r > 0 else ""
+        print(f"{sym:9s} | За год: {cnt:3d} ({pm:4.1f}/мес) | WR: {wr:4.1f}% | Итог: {mark}{net_r:5.1f}R ({mark}{usd_val}$)", flush=True)
 
-        for sym, df in data_map.items():
-            cnt, wr, net_r = backtest_ema13_pullback(df, rr=rr)
-            total_tr += cnt
-            total_r += net_r
-            pm = round(cnt / 12.0, 1)
-            usd_val = round(net_r * risk_usd, 1)
-            stats.append((net_r, sym, cnt, pm, wr, usd_val))
-
-        stats.sort(key=lambda x: x[0], reverse=True)
-        for net_r, sym, cnt, pm, wr, usd_val in stats:
-            mark = "+" if net_r > 0 else ""
-            print(f"{sym:9s} | За год: {cnt:3d} ({pm:4.1f}/мес) | WR: {wr:4.1f}% | Итог: {mark}{net_r:5.1f}R ({mark}{usd_val}$)", flush=True)
-
-        total_pm = round(total_tr / 12.0, 1)
-        total_usd = round(total_r * risk_usd, 1)
-        print(f"ИТОГО ПО ПОРТФЕЛЮ (14 монет): {total_tr} сд./год (~{total_pm}/мес) | {round(total_r, 1):+}R ({total_usd:+}$)", flush=True)
+    total_pm = round(total_tr / 12.0, 1)
+    total_usd = round(total_r * risk_usd, 1)
+    print(f"\nИТОГО ПО ПОРТФЕЛЮ (14 монет): {total_tr} сд./год (~{total_pm}/мес) | {round(total_r, 1):+}R ({total_usd:+}$)", flush=True)
 
 if __name__ == "__main__":
-    run_pullback_test()
+    run_test()
