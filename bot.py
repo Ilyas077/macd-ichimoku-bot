@@ -256,7 +256,8 @@ def main():
     save_state({"pending": pending_map, "sent": sent_map})
 
     if signals or radar_notes:
-        parts = [f"🧭 <b>HASH HEDGE | ТРЕНД-БОТ EMA 13 (1H | 1:5) | {time_str}</b>"]
+        parts = [f"🌊 <b>БОТ №2: ОТКАТ ПО ТРЕНДУ EMA 13 (1:5) | {time_str}</b>\n👉 <i>Действие: если «Вход» — открывай по рынку; если «Наблюдение» — ждём откат</i>"]
+
         if signals:
             parts.append("\n\n".join(signals))
         if radar_notes:
